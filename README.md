@@ -124,6 +124,27 @@ blood lint
 blood test --engine vm
 ```
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `letmutx/dex-parser`@4902c0d6 using identical fixtures, identical FNV-1a 64-bit output checksums (`5144440332741467665`), ABBA interleaving, and `5×` liveness gates. Full harness and all 212 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 211-android-dex Benchmark Workload (Android Dalvik Executable `.dex` v035)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.147 ms/call | 0.372 ms/call | **Blood 2.52× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1888 KiB | 2412 KiB | -22% |
+| **Native ELF binary** (stripped release) | 171.1 KiB | 377.1 KiB | -55% |
+| **Release build time** (cold) | 2.2s | 14.4s | 6.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.168 ms/call | 0.464 ms/call | **Blood 2.76× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 30.1 KiB / **10.0 KiB** | 115.3 KiB / 40.9 KiB | -76% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 14.8 KiB / **7.0 KiB** | 95.8 KiB / 38.6 KiB | -82% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0` (1.05s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.52× faster natively** (`0.147 ms` vs `0.372 ms`) and **Blood is 2.76× faster in WASM32** (-82% `Oz` gz), with `0 unsafe`, `caps: []`, -55% native ELF, and -22% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Credits
 
 Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream study attribution to `letmutx/dex-parser` (MIT) and the Android DEX / Dalvik Bytecode specifications.
