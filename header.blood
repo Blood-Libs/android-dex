@@ -1,0 +1,488 @@
+/// Android `.dex` (v035–v041) 112-byte Header parser, checksum/signature verification,
+/// and zero-allocation `MapListIter`.
+namespace android_dex
+
+/// Supported DEX format versions (`"dex\n035\0"` through `"dex\n041\0"`).
+@derive(Copy, Eq, Show)
+pub enum DexVersion {
+    V035,
+    V036,
+    V037,
+    V038,
+    V039,
+    V040,
+    V041,
+}
+
+/// Numeric DEX version (`35..=41`).
+pub fn DexVersion.number(v: DexVersion) -> u32 {
+    match v {
+        .V035 => 35u32,
+        .V036 => 36u32,
+        .V037 => 37u32,
+        .V038 => 38u32,
+        .V039 => 39u32,
+        .V040 => 40u32,
+        .V041 => 41u32,
+    }
+}
+
+/// Canonical 8-byte header magic `"dex\n0XX\0"` for this version.
+pub fn DexVersion.magic_bytes(v: DexVersion) -> [u8; 8] {
+    let d1: u8 = match v {
+        .V035 | .V036 | .V037 | .V038 | .V039 => '3',
+        .V040 | .V041 => '4',
+    }
+    let d2: u8 = match v {
+        .V035 => '5',
+        .V036 => '6',
+        .V037 => '7',
+        .V038 => '8',
+        .V039 => '9',
+        .V040 => '0',
+        .V041 => '1',
+    }
+    ['d', 'e', 'x', '\n', '0', d1, d2, 0u8]
+}
+
+/// Parse an 8-byte DEX magic sequence `"dex\n035\0"`..`"dex\n041\0"`.
+pub fn parse_magic(data: [u8]) -> DexVersion fails { DexError } {
+    if data.len() < 8u64 {
+        fail .Truncated { offset: 0u64, needed: 8u64, available: data.len() }
+    }
+    if data[0] != 'd' || data[1] != 'e' || data[2] != 'x' || data[3] != '\n' || data[7] != 0u8 {
+        fail .InvalidMagic
+    }
+    let v0: u8 = data[4]
+    let v1: u8 = data[5]
+    let v2: u8 = data[6]
+    if v0 == '0' && v1 == '3' {
+        if v2 == '5' { return .V035 }
+        if v2 == '6' { return .V036 }
+        if v2 == '7' { return .V037 }
+        if v2 == '8' { return .V038 }
+        if v2 == '9' { return .V039 }
+    } else if v0 == '0' && v1 == '4' {
+        if v2 == '0' { return .V040 }
+        if v2 == '1' { return .V041 }
+    }
+    fail .UnsupportedVersion { v0, v1, v2 }
+}
+
+/// Validation controls for `parse_header_with_options` and `DexView.open_with_options`.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Verify the header's Adler-32 checksum over `data[12..file_size]`.
+    pub verify_checksum: bool
+    /// Verify the header's 20-byte SHA-1 signature over `data[32..file_size]`.
+    pub verify_signature: bool
+    /// Require `header.file_size == data.len()` (reject trailing bytes).
+    pub strict_file_size: bool
+}
+
+/// Strict validation: verifies Adler-32, SHA-1 signature, and exact file size.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        verify_checksum: true,
+        verify_signature: true,
+        strict_file_size: true,
+    }
+}
+
+/// Standard validation (matches upstream `dex 0.5.0`): verifies Adler-32 and file size; skips SHA-1.
+pub fn ParseOptions.standard() -> ParseOptions {
+    ParseOptions {
+        verify_checksum: true,
+        verify_signature: false,
+        strict_file_size: true,
+    }
+}
+
+/// Fast validation: header structure & bounds only (skips Adler-32 and SHA-1 hashing).
+pub fn ParseOptions.fast() -> ParseOptions {
+    ParseOptions {
+        verify_checksum: false,
+        verify_signature: false,
+        strict_file_size: false,
+    }
+}
+
+/// Decoded 112-byte DEX `header_item`.
+@derive(Copy, Eq, Show)
+pub struct DexHeader {
+    pub version: DexVersion
+    pub endian: Endian
+    pub checksum: u32
+    pub signature: [u8; 20]
+    pub file_size: u32
+    pub header_size: u32
+    pub endian_tag: u32
+    pub link_size: u32
+    pub link_off: u32
+    pub map_off: u32
+    pub string_ids_size: u32
+    pub string_ids_off: u32
+    pub type_ids_size: u32
+    pub type_ids_off: u32
+    pub proto_ids_size: u32
+    pub proto_ids_off: u32
+    pub field_ids_size: u32
+    pub field_ids_off: u32
+    pub method_ids_size: u32
+    pub method_ids_off: u32
+    pub class_defs_size: u32
+    pub class_defs_off: u32
+    pub data_size: u32
+    pub data_off: u32
+}
+
+priv fn validate_table_bounds(
+    section: SectionKind,
+    count: u32,
+    offset: u32,
+    entry_size: u64,
+    file_size: u64,
+) fails { DexError } {
+    if count == 0u32 {
+        return
+    }
+    let off64: u64 = offset.to_u64()
+    let bytes: u64 = count.to_u64() * entry_size
+    if off64 == 0u64 || (off64 & 3u64) != 0u64 || off64 > file_size || bytes > file_size - off64 {
+        fail .InvalidSectionBounds { section, offset, size: count }
+    }
+}
+
+/// Verify the header's Adler-32 checksum over `data[12..file_size]` (zero heap allocations).
+pub fn verify_adler32(data: [u8], endian: Endian, file_size: u32) -> bool {
+    let fsz: u64 = file_size.to_u64()
+    if fsz < HEADER_SIZE.to_u64() || fsz > data.len() {
+        return false
+    }
+    let expected: u32 = load_u32_endian(data, 8u64, endian)
+    let computed: u32 = adler32(data[12u64..fsz])
+    computed == expected
+}
+
+/// Verify the header's 20-byte SHA-1 signature over `data[32..file_size]` (zero heap allocations).
+pub fn verify_sha1(data: [u8], file_size: u32) -> bool {
+    let fsz: u64 = file_size.to_u64()
+    if fsz < HEADER_SIZE.to_u64() || fsz > data.len() {
+        return false
+    }
+    let digest: [u8; 20] = sha1(data[32u64..fsz])
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if digest[i] != data[12u64 + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Detect the DEX byte order from `data[40..44]` (`0x12345678` LE or `0x78563412` BE).
+pub fn detect_endian(data: [u8]) -> Endian fails { DexError } {
+    if data.len() < 44u64 {
+        fail .Truncated { offset: 40u64, needed: 4u64, available: if data.len() > 40u64 { data.len() - 40u64 } else { 0u64 } }
+    }
+    let raw_le: u32 = std.bytes.load_u32_le(data, 40u64)
+    if raw_le == ENDIAN_CONSTANT {
+        .Little
+    } else if raw_le == REVERSE_ENDIAN_CONSTANT {
+        .Big
+    } else {
+        fail .InvalidEndianTag { tag: raw_le }
+    }
+}
+
+/// Parse and validate a 112-byte DEX header with configurable validation options (zero heap allocs).
+pub fn parse_header_with_options(data: [u8], opts: ParseOptions) -> DexHeader fails { DexError } {
+    let version: DexVersion = parse_magic(data)?
+    if data.len() < HEADER_SIZE.to_u64() {
+        fail .Truncated { offset: 0u64, needed: HEADER_SIZE.to_u64(), available: data.len() }
+    }
+    let endian: Endian = detect_endian(data)?
+
+    let checksum: u32 = load_u32_endian(data, 8u64, endian)
+    let signature: [u8; 20] = [
+        data[12], data[13], data[14], data[15], data[16],
+        data[17], data[18], data[19], data[20], data[21],
+        data[22], data[23], data[24], data[25], data[26],
+        data[27], data[28], data[29], data[30], data[31],
+    ]
+    let file_size: u32 = load_u32_endian(data, 32u64, endian)
+    let header_size: u32 = load_u32_endian(data, 36u64, endian)
+    let endian_tag: u32 = load_u32_endian(data, 40u64, endian)
+    let link_size: u32 = load_u32_endian(data, 44u64, endian)
+    let link_off: u32 = load_u32_endian(data, 48u64, endian)
+    let map_off: u32 = load_u32_endian(data, 52u64, endian)
+    let string_ids_size: u32 = load_u32_endian(data, 56u64, endian)
+    let string_ids_off: u32 = load_u32_endian(data, 60u64, endian)
+    let type_ids_size: u32 = load_u32_endian(data, 64u64, endian)
+    let type_ids_off: u32 = load_u32_endian(data, 68u64, endian)
+    let proto_ids_size: u32 = load_u32_endian(data, 72u64, endian)
+    let proto_ids_off: u32 = load_u32_endian(data, 76u64, endian)
+    let field_ids_size: u32 = load_u32_endian(data, 80u64, endian)
+    let field_ids_off: u32 = load_u32_endian(data, 84u64, endian)
+    let method_ids_size: u32 = load_u32_endian(data, 88u64, endian)
+    let method_ids_off: u32 = load_u32_endian(data, 92u64, endian)
+    let class_defs_size: u32 = load_u32_endian(data, 96u64, endian)
+    let class_defs_off: u32 = load_u32_endian(data, 100u64, endian)
+    let data_size: u32 = load_u32_endian(data, 104u64, endian)
+    let data_off: u32 = load_u32_endian(data, 108u64, endian)
+
+    if header_size != HEADER_SIZE {
+        fail .InvalidHeaderSize { found: header_size }
+    }
+    let fsz: u64 = file_size.to_u64()
+    if fsz < HEADER_SIZE.to_u64() || fsz > data.len() {
+        fail .InvalidFileSize { declared: file_size, actual: data.len() }
+    }
+    if opts.strict_file_size && fsz != data.len() {
+        fail .InvalidFileSize { declared: file_size, actual: data.len() }
+    }
+    if type_ids_size > MAX_U16_TABLE_SIZE {
+        fail .InvalidSectionBounds { section: .TypeIds, offset: type_ids_off, size: type_ids_size }
+    }
+    if proto_ids_size > MAX_U16_TABLE_SIZE {
+        fail .InvalidSectionBounds { section: .ProtoIds, offset: proto_ids_off, size: proto_ids_size }
+    }
+
+    validate_table_bounds(.StringIds, string_ids_size, string_ids_off, 4u64, fsz)?
+    validate_table_bounds(.TypeIds, type_ids_size, type_ids_off, 4u64, fsz)?
+    validate_table_bounds(.ProtoIds, proto_ids_size, proto_ids_off, 12u64, fsz)?
+    validate_table_bounds(.FieldIds, field_ids_size, field_ids_off, 8u64, fsz)?
+    validate_table_bounds(.MethodIds, method_ids_size, method_ids_off, 8u64, fsz)?
+    validate_table_bounds(.ClassDefs, class_defs_size, class_defs_off, 32u64, fsz)?
+
+    if link_size > 0u32 {
+        let lo: u64 = link_off.to_u64()
+        let ls: u64 = link_size.to_u64()
+        if lo == 0u64 || lo > fsz || ls > fsz - lo {
+            fail .InvalidSectionBounds { section: .Link, offset: link_off, size: link_size }
+        }
+    }
+
+    let doff: u64 = data_off.to_u64()
+    let dsz: u64 = data_size.to_u64()
+    if dsz > 0u64 {
+        if doff > fsz || dsz > fsz - doff {
+            fail .InvalidSectionBounds { section: .Data, offset: data_off, size: data_size }
+        }
+    }
+    let moff: u64 = map_off.to_u64()
+    if moff == 0u64 || (moff & 3u64) != 0u64 || moff < doff || moff >= doff + dsz || moff + 4u64 > fsz {
+        fail .OffsetOutOfDataSection { offset: map_off }
+    }
+
+    if opts.verify_checksum {
+        let computed: u32 = adler32(data[12u64..fsz])
+        if computed != checksum {
+            fail .ChecksumMismatch { expected: checksum, computed }
+        }
+    }
+    if opts.verify_signature {
+        let digest: [u8; 20] = sha1(data[32u64..fsz])
+        let i: u64 = 0u64
+        while i < 20u64 {
+            if digest[i] != signature[i] {
+                fail .SignatureMismatch
+            }
+            i += 1u64
+        }
+    }
+
+    DexHeader {
+        version,
+        endian,
+        checksum,
+        signature,
+        file_size,
+        header_size,
+        endian_tag,
+        link_size,
+        link_off,
+        map_off,
+        string_ids_size,
+        string_ids_off,
+        type_ids_size,
+        type_ids_off,
+        proto_ids_size,
+        proto_ids_off,
+        field_ids_size,
+        field_ids_off,
+        method_ids_size,
+        method_ids_off,
+        class_defs_size,
+        class_defs_off,
+        data_size,
+        data_off,
+    }
+}
+
+/// Parse and validate a 112-byte DEX header using strict checks (Adler-32 + SHA-1 + exact size).
+pub fn parse_header(data: [u8]) -> DexHeader fails { DexError } {
+    parse_header_with_options(data, ParseOptions.strict())?
+}
+
+// ---------------------------------------------------------------------------
+// DEX Map List (`map_list` & `map_item`, TYPE_* codes 0x0000..=0xF000)
+// ---------------------------------------------------------------------------
+
+pub const TYPE_HEADER_ITEM: u16 = 0x0000u16
+pub const TYPE_STRING_ID_ITEM: u16 = 0x0001u16
+pub const TYPE_TYPE_ID_ITEM: u16 = 0x0002u16
+pub const TYPE_PROTO_ID_ITEM: u16 = 0x0003u16
+pub const TYPE_FIELD_ID_ITEM: u16 = 0x0004u16
+pub const TYPE_METHOD_ID_ITEM: u16 = 0x0005u16
+pub const TYPE_CLASS_DEF_ITEM: u16 = 0x0006u16
+pub const TYPE_CALL_SITE_ID_ITEM: u16 = 0x0007u16
+pub const TYPE_METHOD_HANDLE_ITEM: u16 = 0x0008u16
+pub const TYPE_MAP_LIST: u16 = 0x1000u16
+pub const TYPE_TYPE_LIST: u16 = 0x1001u16
+pub const TYPE_ANNOTATION_SET_REF_LIST: u16 = 0x1002u16
+pub const TYPE_ANNOTATION_SET_ITEM: u16 = 0x1003u16
+pub const TYPE_CLASS_DATA_ITEM: u16 = 0x2000u16
+pub const TYPE_CODE_ITEM: u16 = 0x2001u16
+pub const TYPE_STRING_DATA_ITEM: u16 = 0x2002u16
+pub const TYPE_DEBUG_INFO_ITEM: u16 = 0x2003u16
+pub const TYPE_ANNOTATION_ITEM: u16 = 0x2004u16
+pub const TYPE_ENCODED_ARRAY_ITEM: u16 = 0x2005u16
+pub const TYPE_ANNOTATIONS_DIRECTORY_ITEM: u16 = 0x2006u16
+pub const TYPE_HIDDENAPI_CLASS_DATA_ITEM: u16 = 0xF000u16
+
+/// Typed DEX `map_item.type` discriminator (`0x0000..=0x2006` + `0xF000`).
+@derive(Copy, Eq, Show)
+pub enum MapItemType {
+    HeaderItem,
+    StringIdItem,
+    TypeIdItem,
+    ProtoIdItem,
+    FieldIdItem,
+    MethodIdItem,
+    ClassDefItem,
+    CallSiteIdItem,
+    MethodHandleItem,
+    MapList,
+    TypeList,
+    AnnotationSetRefList,
+    AnnotationSetItem,
+    ClassDataItem,
+    CodeItem,
+    StringDataItem,
+    DebugInfoItem,
+    AnnotationItem,
+    EncodedArrayItem,
+    AnnotationsDirectoryItem,
+    HiddenApiClassDataItem,
+}
+
+/// Convert a raw `u16` DEX `TYPE_*` code to `MapItemType`.
+pub fn MapItemType.from_u16(code: u16) -> MapItemType fails { DexError } {
+    match code {
+        0x0000u16 => .HeaderItem,
+        0x0001u16 => .StringIdItem,
+        0x0002u16 => .TypeIdItem,
+        0x0003u16 => .ProtoIdItem,
+        0x0004u16 => .FieldIdItem,
+        0x0005u16 => .MethodIdItem,
+        0x0006u16 => .ClassDefItem,
+        0x0007u16 => .CallSiteIdItem,
+        0x0008u16 => .MethodHandleItem,
+        0x1000u16 => .MapList,
+        0x1001u16 => .TypeList,
+        0x1002u16 => .AnnotationSetRefList,
+        0x1003u16 => .AnnotationSetItem,
+        0x2000u16 => .ClassDataItem,
+        0x2001u16 => .CodeItem,
+        0x2002u16 => .StringDataItem,
+        0x2003u16 => .DebugInfoItem,
+        0x2004u16 => .AnnotationItem,
+        0x2005u16 => .EncodedArrayItem,
+        0x2006u16 => .AnnotationsDirectoryItem,
+        0xF000u16 => .HiddenApiClassDataItem,
+        _ => fail .InvalidMapItemType { code },
+    }
+}
+
+/// Convert a `MapItemType` to its wire `u16` code.
+pub fn MapItemType.to_u16(t: MapItemType) -> u16 {
+    match t {
+        .HeaderItem => TYPE_HEADER_ITEM,
+        .StringIdItem => TYPE_STRING_ID_ITEM,
+        .TypeIdItem => TYPE_TYPE_ID_ITEM,
+        .ProtoIdItem => TYPE_PROTO_ID_ITEM,
+        .FieldIdItem => TYPE_FIELD_ID_ITEM,
+        .MethodIdItem => TYPE_METHOD_ID_ITEM,
+        .ClassDefItem => TYPE_CLASS_DEF_ITEM,
+        .CallSiteIdItem => TYPE_CALL_SITE_ID_ITEM,
+        .MethodHandleItem => TYPE_METHOD_HANDLE_ITEM,
+        .MapList => TYPE_MAP_LIST,
+        .TypeList => TYPE_TYPE_LIST,
+        .AnnotationSetRefList => TYPE_ANNOTATION_SET_REF_LIST,
+        .AnnotationSetItem => TYPE_ANNOTATION_SET_ITEM,
+        .ClassDataItem => TYPE_CLASS_DATA_ITEM,
+        .CodeItem => TYPE_CODE_ITEM,
+        .StringDataItem => TYPE_STRING_DATA_ITEM,
+        .DebugInfoItem => TYPE_DEBUG_INFO_ITEM,
+        .AnnotationItem => TYPE_ANNOTATION_ITEM,
+        .EncodedArrayItem => TYPE_ENCODED_ARRAY_ITEM,
+        .AnnotationsDirectoryItem => TYPE_ANNOTATIONS_DIRECTORY_ITEM,
+        .HiddenApiClassDataItem => TYPE_HIDDENAPI_CLASS_DATA_ITEM,
+    }
+}
+
+/// Single 12-byte entry from a DEX `map_list`.
+@derive(Copy, Eq, Show)
+pub struct MapItem {
+    pub item_type: MapItemType
+    pub size: u32
+    pub offset: u32
+}
+
+/// Zero-allocation iterator over entries in a DEX `map_list`.
+@derive(Copy)
+pub struct MapListIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u32
+}
+
+/// Construct a `MapListIter` starting at `map_off` inside `data`.
+pub fn MapListIter.new(data: [u8], map_off: u32, endian: Endian) -> MapListIter fails { DexError } {
+    let off: u64 = map_off.to_u64()
+    let count: u32 = read_u32_at(data, off, endian)?
+    let items_off: u64 = off + 4u64
+    let needed: u64 = count.to_u64() * 12u64
+    if items_off > data.len() || needed > data.len() - items_off {
+        fail .InvalidSectionBounds { section: .MapList, offset: map_off, size: count }
+    }
+    MapListIter {
+        data,
+        endian,
+        pos: items_off,
+        remaining: count,
+    }
+}
+
+/// Remaining `map_item` entries in the iterator.
+@inline(always)
+pub fn MapListIter.remaining(it: MapListIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next `MapItem`, advancing the iterator with zero heap allocations.
+pub fn MapListIter.next(mut it: MapListIter) -> Option<MapItem> fails { DexError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let code: u16 = load_u16_endian(it.data, it.pos, it.endian)
+    let item_type: MapItemType = MapItemType.from_u16(code)?
+    let size: u32 = load_u32_endian(it.data, it.pos + 4u64, it.endian)
+    let offset: u32 = load_u32_endian(it.data, it.pos + 8u64, it.endian)
+    it.pos += 12u64
+    it.remaining -= 1u32
+    .Some(MapItem { item_type, size, offset })
+}

@@ -1,0 +1,771 @@
+/// Binary encodings and integrity digests for Android `.dex` files:
+/// - Fast chunked RFC 1950 **Adler-32** checksum (`adler32`, `adler32_update`)
+/// - Pure-Blood zero-allocation FIPS 180-4 **SHA-1** digest (`sha1`)
+/// - Strict 32-bit **ULEB128 / SLEB128 / ULEB128p1** readers & writers
+/// - **MUTF-8 (DEX Modified UTF-8)** zero-alloc classifier, decoder, transcoder, encoder,
+///   UTF-16 length calculator, and canonical UTF-16 code-unit comparator.
+namespace android_dex
+
+// ---------------------------------------------------------------------------
+// 1. Adler-32 (RFC 1950, chunked NMAX = 5552, zero heap allocations)
+// ---------------------------------------------------------------------------
+
+priv const ADLER_MOD: u32 = 65521u32
+priv const ADLER_NMAX: u64 = 5552u64
+
+/// Update a running Adler-32 state with `data`.
+pub fn adler32_update(state: u32, data: [u8]) -> u32 {
+    let s1: u32 = state & 0xFFFFu32
+    let s2: u32 = (state >> 16u32) & 0xFFFFu32
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let rem: u64 = n - i
+        let chunk: u64 = if rem < ADLER_NMAX { rem } else { ADLER_NMAX }
+        let end: u64 = i + chunk
+
+        while i + 8u64 <= end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            s1 += data[i + 1u64].to_u32()
+            s2 += s1
+            s1 += data[i + 2u64].to_u32()
+            s2 += s1
+            s1 += data[i + 3u64].to_u32()
+            s2 += s1
+            s1 += data[i + 4u64].to_u32()
+            s2 += s1
+            s1 += data[i + 5u64].to_u32()
+            s2 += s1
+            s1 += data[i + 6u64].to_u32()
+            s2 += s1
+            s1 += data[i + 7u64].to_u32()
+            s2 += s1
+            i += 8u64
+        }
+        while i < end {
+            s1 += data[i].to_u32()
+            s2 += s1
+            i += 1u64
+        }
+        s1 = s1 % ADLER_MOD
+        s2 = s2 % ADLER_MOD
+    }
+    (s2 << 16u32) | s1
+}
+
+/// Compute the RFC 1950 Adler-32 checksum of `data` (zero heap allocations).
+@inline(always)
+pub fn adler32(data: [u8]) -> u32 {
+    adler32_update(1u32, data)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure-Blood SHA-1 (FIPS 180-4, zero heap allocations)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn sha1_compress(mut h: [u32; 5], block: [u8]) {
+    let w: [u32; 80] = [0u32; 80]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        w[i] = std.bytes.load_u32_be(block, i * 4u64)
+        i += 1u64
+    }
+    while i < 80u64 {
+        w[i] = rotl32(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32)
+        i += 1u64
+    }
+
+    let a: u32 = h[0]
+    let b: u32 = h[1]
+    let c: u32 = h[2]
+    let d: u32 = h[3]
+    let e: u32 = h[4]
+
+    let r: u64 = 0u64
+    while r < 20u64 {
+        let f: u32 = (b & c) | ((b ^ 0xFFFF_FFFFu32) & d)
+        let tmp: u32 = rotl32(a, 5u32) + f + e + 0x5A82_7999u32 + w[r]
+        e = d
+        d = c
+        c = rotl32(b, 30u32)
+        b = a
+        a = tmp
+        r += 1u64
+    }
+    while r < 40u64 {
+        let f: u32 = b ^ c ^ d
+        let tmp: u32 = rotl32(a, 5u32) + f + e + 0x6ED9_EBA1u32 + w[r]
+        e = d
+        d = c
+        c = rotl32(b, 30u32)
+        b = a
+        a = tmp
+        r += 1u64
+    }
+    while r < 60u64 {
+        let f: u32 = (b & c) | (b & d) | (c & d)
+        let tmp: u32 = rotl32(a, 5u32) + f + e + 0x8F1B_BCDCu32 + w[r]
+        e = d
+        d = c
+        c = rotl32(b, 30u32)
+        b = a
+        a = tmp
+        r += 1u64
+    }
+    while r < 80u64 {
+        let f: u32 = b ^ c ^ d
+        let tmp: u32 = rotl32(a, 5u32) + f + e + 0xCA62_C1D6u32 + w[r]
+        e = d
+        d = c
+        c = rotl32(b, 30u32)
+        b = a
+        a = tmp
+        r += 1u64
+    }
+
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+}
+
+/// Compute the 20-byte FIPS 180-4 SHA-1 digest of `data` with zero heap allocations.
+@overflow(wrap)
+pub fn sha1(data: [u8]) -> [u8; 20] {
+    let h: [u32; 5] = [
+        0x6745_2301u32,
+        0xEFCD_AB89u32,
+        0x98BA_DCFEu32,
+        0x1032_5476u32,
+        0xC3D2_E1F0u32,
+    ]
+
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    while pos + 64u64 <= n {
+        sha1_compress(mut h, data[pos..pos + 64u64])
+        pos += 64u64
+    }
+
+    let rem: u64 = n - pos
+    let pad: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < rem {
+        pad[k] = data[pos + k]
+        k += 1u64
+    }
+    pad[rem] = 0x80u8
+    if rem >= 56u64 {
+        sha1_compress(mut h, pad[0u64..64u64])
+        let z: u64 = 0u64
+        while z < 56u64 {
+            pad[z] = 0u8
+            z += 1u64
+        }
+    }
+    let bit_len: u64 = n << 3u64
+    pad[56] = ((bit_len >> 56u64) & 0xFFu64).to_u8()
+    pad[57] = ((bit_len >> 48u64) & 0xFFu64).to_u8()
+    pad[58] = ((bit_len >> 40u64) & 0xFFu64).to_u8()
+    pad[59] = ((bit_len >> 32u64) & 0xFFu64).to_u8()
+    pad[60] = ((bit_len >> 24u64) & 0xFFu64).to_u8()
+    pad[61] = ((bit_len >> 16u64) & 0xFFu64).to_u8()
+    pad[62] = ((bit_len >> 8u64) & 0xFFu64).to_u8()
+    pad[63] = (bit_len & 0xFFu64).to_u8()
+    sha1_compress(mut h, pad[0u64..64u64])
+
+    let out: [u8; 20] = [0u8; 20]
+    let wi: u64 = 0u64
+    while wi < 5u64 {
+        let word: u32 = h[wi]
+        let base: u64 = wi * 4u64
+        out[base] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[base + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[base + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[base + 3u64] = (word & 0xFFu32).to_u8()
+        wi += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Strict 32-bit LEB128 Codecs (ULEB128, SLEB128, ULEB128p1)
+// ---------------------------------------------------------------------------
+
+/// Decoded `uleb128` value and byte offset immediately after the encoded bytes.
+@derive(Copy, Eq, Show)
+pub struct LebU32 {
+    pub value: u32
+    pub next: u64
+}
+
+/// Decoded `sleb128` value and byte offset immediately after the encoded bytes.
+@derive(Copy, Eq, Show)
+pub struct LebI32 {
+    pub value: i32
+    pub next: u64
+}
+
+/// Decoded `uleb128p1` value (`0` -> `.None` / `NO_INDEX`, `n` -> `.Some(n - 1)`).
+@derive(Copy, Eq, Show)
+pub struct LebOptU32 {
+    pub value: Option<u32>
+    pub next: u64
+}
+
+/// Decode a strict 32-bit unsigned LEB128 (1..=5 bytes, zero overflow) at `offset`.
+@inline(always)
+pub fn read_uleb128(data: [u8], offset: u64) -> LebU32 fails { DexError } {
+    let n: u64 = data.len()
+    if offset >= n {
+        fail .Truncated { offset, needed: 1u64, available: 0u64 }
+    }
+    let b0: u8 = data[offset]
+    if b0 < 0x80u8 {
+        return LebU32 { value: b0.to_u32(), next: offset + 1u64 }
+    }
+    read_uleb128_slow(data, offset, b0)?
+}
+
+priv fn read_uleb128_slow(data: [u8], offset: u64, b0: u8) -> LebU32 fails { DexError } {
+    let n: u64 = data.len()
+    let val: u32 = (b0 & 0x7Fu8).to_u32()
+
+    if offset + 1u64 >= n {
+        fail .Truncated { offset: offset + 1u64, needed: 1u64, available: 0u64 }
+    }
+    let b1: u8 = data[offset + 1u64]
+    val = val | ((b1 & 0x7Fu8).to_u32() << 7u32)
+    if b1 < 0x80u8 {
+        return LebU32 { value: val, next: offset + 2u64 }
+    }
+
+    if offset + 2u64 >= n {
+        fail .Truncated { offset: offset + 2u64, needed: 1u64, available: 0u64 }
+    }
+    let b2: u8 = data[offset + 2u64]
+    val = val | ((b2 & 0x7Fu8).to_u32() << 14u32)
+    if b2 < 0x80u8 {
+        return LebU32 { value: val, next: offset + 3u64 }
+    }
+
+    if offset + 3u64 >= n {
+        fail .Truncated { offset: offset + 3u64, needed: 1u64, available: 0u64 }
+    }
+    let b3: u8 = data[offset + 3u64]
+    val = val | ((b3 & 0x7Fu8).to_u32() << 21u32)
+    if b3 < 0x80u8 {
+        return LebU32 { value: val, next: offset + 4u64 }
+    }
+
+    if offset + 4u64 >= n {
+        fail .Truncated { offset: offset + 4u64, needed: 1u64, available: 0u64 }
+    }
+    let b4: u8 = data[offset + 4u64]
+    if b4 >= 0x80u8 {
+        fail .InvalidLeb128 { offset }
+    }
+    if b4 >= 0x10u8 {
+        fail .Leb128Overflow { offset }
+    }
+    val = val | (b4.to_u32() << 28u32)
+    LebU32 { value: val, next: offset + 5u64 }
+}
+
+/// Decode a strict 32-bit signed LEB128 (1..=5 bytes, zero overflow) at `offset`.
+@inline(always)
+pub fn read_sleb128(data: [u8], offset: u64) -> LebI32 fails { DexError } {
+    let n: u64 = data.len()
+    if offset >= n {
+        fail .Truncated { offset, needed: 1u64, available: 0u64 }
+    }
+    let b0: u8 = data[offset]
+    if b0 < 0x80u8 {
+        let bits: u32 = if (b0 & 0x40u8) != 0u8 {
+            b0.to_u32() | 0xFFFF_FF80u32
+        } else {
+            b0.to_u32()
+        }
+        return LebI32 { value: bits.to_i32(), next: offset + 1u64 }
+    }
+    read_sleb128_slow(data, offset, b0)?
+}
+
+priv fn read_sleb128_slow(data: [u8], offset: u64, b0: u8) -> LebI32 fails { DexError } {
+    let n: u64 = data.len()
+    let val: u32 = (b0 & 0x7Fu8).to_u32()
+
+    if offset + 1u64 >= n {
+        fail .Truncated { offset: offset + 1u64, needed: 1u64, available: 0u64 }
+    }
+    let b1: u8 = data[offset + 1u64]
+    val = val | ((b1 & 0x7Fu8).to_u32() << 7u32)
+    if b1 < 0x80u8 {
+        let bits: u32 = if (b1 & 0x40u8) != 0u8 { val | 0xFFFF_C000u32 } else { val }
+        return LebI32 { value: bits.to_i32(), next: offset + 2u64 }
+    }
+
+    if offset + 2u64 >= n {
+        fail .Truncated { offset: offset + 2u64, needed: 1u64, available: 0u64 }
+    }
+    let b2: u8 = data[offset + 2u64]
+    val = val | ((b2 & 0x7Fu8).to_u32() << 14u32)
+    if b2 < 0x80u8 {
+        let bits: u32 = if (b2 & 0x40u8) != 0u8 { val | 0xFFE0_0000u32 } else { val }
+        return LebI32 { value: bits.to_i32(), next: offset + 3u64 }
+    }
+
+    if offset + 3u64 >= n {
+        fail .Truncated { offset: offset + 3u64, needed: 1u64, available: 0u64 }
+    }
+    let b3: u8 = data[offset + 3u64]
+    val = val | ((b3 & 0x7Fu8).to_u32() << 21u32)
+    if b3 < 0x80u8 {
+        let bits: u32 = if (b3 & 0x40u8) != 0u8 { val | 0xF000_0000u32 } else { val }
+        return LebI32 { value: bits.to_i32(), next: offset + 4u64 }
+    }
+
+    if offset + 4u64 >= n {
+        fail .Truncated { offset: offset + 4u64, needed: 1u64, available: 0u64 }
+    }
+    let b4: u8 = data[offset + 4u64]
+    if b4 >= 0x80u8 {
+        fail .InvalidLeb128 { offset }
+    }
+    let sign_bits: u8 = b4 & 0x78u8
+    if sign_bits != 0x00u8 && sign_bits != 0x78u8 {
+        fail .Leb128Overflow { offset }
+    }
+    val = val | ((b4 & 0x0Fu8).to_u32() << 28u32)
+    LebI32 { value: val.to_i32(), next: offset + 5u64 }
+}
+
+/// Decode a `uleb128p1` value at `offset` (`0` -> `.None`, `n` -> `.Some(n - 1)`).
+@inline(always)
+pub fn read_uleb128p1(data: [u8], offset: u64) -> LebOptU32 fails { DexError } {
+    let r: LebU32 = read_uleb128(data, offset)?
+    if r.value == 0u32 {
+        LebOptU32 { value: .None, next: r.next }
+    } else {
+        LebOptU32 { value: .Some(r.value - 1u32), next: r.next }
+    }
+}
+
+/// Encode a `u32` as `uleb128` into `out`.
+pub fn write_uleb128(mut out: std.bytes.Bytes, v: u32) {
+    let rem: u32 = v
+    loop {
+        let byte: u8 = (rem & 0x7Fu32).to_u8()
+        rem = rem >> 7u32
+        if rem == 0u32 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode an `i32` as `sleb128` into `out`.
+pub fn write_sleb128(mut out: std.bytes.Bytes, v: i32) {
+    let rem: i32 = v
+    loop {
+        let byte: u8 = (rem.to_u32() & 0x7Fu32).to_u8()
+        rem = rem >> 7i32
+        let sign: bool = (byte & 0x40u8) != 0u8
+        if (rem == 0i32 && !sign) || (rem == -1i32 && sign) {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80u8)
+    }
+}
+
+/// Encode an `Option<u32>` as `uleb128p1` into `out` (`.None` -> `0`, `.Some(x)` -> `x + 1`).
+pub fn write_uleb128p1(mut out: std.bytes.Bytes, v: Option<u32>) fails { DexError } {
+    match v {
+        .None => out.push_byte(0u8),
+        .Some(x) => {
+            if x == NO_INDEX {
+                fail .InvalidWriterInput
+            }
+            write_uleb128(mut out, x + 1u32)
+        },
+    }
+}
+
+/// Return the encoded byte length of `v` as `uleb128` (`1..=5`).
+pub fn uleb128_len(v: u32) -> u64 {
+    if v < (1u32 << 7u32) {
+        1u64
+    } else if v < (1u32 << 14u32) {
+        2u64
+    } else if v < (1u32 << 21u32) {
+        3u64
+    } else if v < (1u32 << 28u32) {
+        4u64
+    } else {
+        5u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. DEX Modified UTF-8 (MUTF-8) Codec
+// ---------------------------------------------------------------------------
+
+/// Classification of raw DEX `string_data_item` payload bytes (excluding trailing `0x00`).
+@derive(Copy, Eq, Show)
+pub enum Mutf8Kind {
+    /// Pure non-NUL 7-bit ASCII (`0x01..=0x7F`); valid UTF-8 zero-copy slice.
+    DirectAscii,
+    /// Valid BMP UTF-8 containing multi-byte sequences but no `0xC0 0x80` or surrogates; zero-copy slice.
+    DirectUtf8,
+    /// Valid MUTF-8 requiring transcoding (`0xC0 0x80` -> `\0` or 6-byte surrogate pairs -> 4-byte UTF-8).
+    NeedsDecode,
+    /// Malformed MUTF-8 byte sequence.
+    Invalid { offset: u64 },
+}
+
+/// Classify `bytes` under DEX MUTF-8 rules with zero heap allocations and a tight ASCII fast path.
+pub fn classify_mutf8(bytes: [u8]) -> Mutf8Kind {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 0u8 {
+            return .Invalid { offset: i }
+        }
+        if b >= 0x80u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == n {
+        return .DirectAscii
+    }
+
+    let needs_decode: bool = false
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 == 0u8 {
+            return .Invalid { offset: i }
+        }
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 == 0xC0u8 {
+            if i + 1u64 >= n || bytes[i + 1u64] != 0x80u8 {
+                return .Invalid { offset: i }
+            }
+            needs_decode = true
+            i += 2u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                return .Invalid { offset: i }
+            }
+            if (bytes[i + 1u64] & 0xC0u8) != 0x80u8 {
+                return .Invalid { offset: i + 1u64 }
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                return .Invalid { offset: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                return .Invalid { offset: i }
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                return .Invalid { offset: i }
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                if b1 > 0xAFu8 || i + 5u64 >= n {
+                    return .Invalid { offset: i }
+                }
+                let b3: u8 = bytes[i + 3u64]
+                let b4: u8 = bytes[i + 4u64]
+                let b5: u8 = bytes[i + 5u64]
+                if b3 != 0xEDu8 || b4 < 0xB0u8 || b4 > 0xBFu8 || (b5 & 0xC0u8) != 0x80u8 {
+                    return .Invalid { offset: i }
+                }
+                needs_decode = true
+                i += 6u64
+            } else {
+                i += 3u64
+            }
+        } else {
+            return .Invalid { offset: i }
+        }
+    }
+
+    if needs_decode { .NeedsDecode } else { .DirectUtf8 }
+}
+
+/// Decode a DEX MUTF-8 byte slice directly into a caller-supplied buffer (zero heap allocations).
+///
+/// Returns the number of standard UTF-8 bytes written into `out`.
+pub fn decode_mutf8_into(bytes: [u8], mut out: [u8]) -> u64 fails { DexError } {
+    match classify_mutf8(bytes) {
+        .Invalid { offset } => fail .InvalidMutf8 { offset },
+        .DirectAscii | .DirectUtf8 => {
+            let n: u64 = bytes.len()
+            if out.len() < n {
+                fail .BufferTooSmall { needed: n, available: out.len() }
+            }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = bytes[i]
+                i += 1u64
+            }
+            n
+        },
+        .NeedsDecode => {
+            let n: u64 = bytes.len()
+            let cap: u64 = out.len()
+            let i: u64 = 0u64
+            let w: u64 = 0u64
+            while i < n {
+                let b0: u8 = bytes[i]
+                if b0 < 0x80u8 {
+                    if w >= cap { fail .BufferTooSmall { needed: w + 1u64, available: cap } }
+                    out[w] = b0
+                    w += 1u64
+                    i += 1u64
+                } else if b0 == 0xC0u8 {
+                    if w >= cap { fail .BufferTooSmall { needed: w + 1u64, available: cap } }
+                    out[w] = 0u8
+                    w += 1u64
+                    i += 2u64
+                } else if b0 <= 0xDFu8 {
+                    if w + 2u64 > cap { fail .BufferTooSmall { needed: w + 2u64, available: cap } }
+                    out[w] = b0
+                    out[w + 1u64] = bytes[i + 1u64]
+                    w += 2u64
+                    i += 2u64
+                } else if b0 == 0xEDu8 && bytes[i + 1u64] >= 0xA0u8 {
+                    if w + 4u64 > cap { fail .BufferTooSmall { needed: w + 4u64, available: cap } }
+                    let b1: u8 = bytes[i + 1u64]
+                    let b2: u8 = bytes[i + 2u64]
+                    let b4: u8 = bytes[i + 4u64]
+                    let b5: u8 = bytes[i + 5u64]
+                    let hi: u32 = ((b1 & 0x0Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+                    let lo: u32 = ((b4 & 0x0Fu8).to_u32() << 6u32) | (b5 & 0x3Fu8).to_u32()
+                    let cp: u32 = 0x10000u32 + (hi << 10u32) + lo
+                    out[w] = (0xF0u32 | (cp >> 18u32)).to_u8()
+                    out[w + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+                    out[w + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+                    out[w + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+                    w += 4u64
+                    i += 6u64
+                } else {
+                    if w + 3u64 > cap { fail .BufferTooSmall { needed: w + 3u64, available: cap } }
+                    out[w] = b0
+                    out[w + 1u64] = bytes[i + 1u64]
+                    out[w + 2u64] = bytes[i + 2u64]
+                    w += 3u64
+                    i += 3u64
+                }
+            }
+            w
+        },
+    }
+}
+
+/// Decode a DEX MUTF-8 byte slice into an owned standard UTF-8 Blood `str`.
+pub fn decode_mutf8(bytes: [u8]) -> str fails { DexError } {
+    match classify_mutf8(bytes) {
+        .Invalid { offset } => fail .InvalidMutf8 { offset },
+        .DirectAscii | .DirectUtf8 => {
+            try { std.bytes.to_str(bytes)? } catch {
+                std.Malformed { at } => fail .InvalidMutf8 { offset: at },
+            }
+        },
+        .NeedsDecode => {
+            let n: u64 = bytes.len()
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                let b0: u8 = bytes[i]
+                if b0 < 0x80u8 {
+                    out.push_byte(b0)
+                    i += 1u64
+                } else if b0 == 0xC0u8 {
+                    out.push_byte(0u8)
+                    i += 2u64
+                } else if b0 <= 0xDFu8 {
+                    out.push_byte(b0)
+                    out.push_byte(bytes[i + 1u64])
+                    i += 2u64
+                } else if b0 == 0xEDu8 && bytes[i + 1u64] >= 0xA0u8 {
+                    let b1: u8 = bytes[i + 1u64]
+                    let b2: u8 = bytes[i + 2u64]
+                    let b4: u8 = bytes[i + 4u64]
+                    let b5: u8 = bytes[i + 5u64]
+                    let hi: u32 = ((b1 & 0x0Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+                    let lo: u32 = ((b4 & 0x0Fu8).to_u32() << 6u32) | (b5 & 0x3Fu8).to_u32()
+                    let cp: u32 = 0x10000u32 + (hi << 10u32) + lo
+                    out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+                    out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                    i += 6u64
+                } else {
+                    out.push_byte(b0)
+                    out.push_byte(bytes[i + 1u64])
+                    out.push_byte(bytes[i + 2u64])
+                    i += 3u64
+                }
+            }
+            try { out.to_str()? } catch {
+                std.Malformed { at } => fail .InvalidMutf8 { offset: at },
+            }
+        },
+    }
+}
+
+/// Append a standard UTF-8 Blood `str` encoded as DEX MUTF-8 into `out` (without trailing NUL).
+pub fn push_mutf8(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let direct: bool = true
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0u8 || b >= 0xF0u8 {
+            direct = false
+            break
+        }
+        i += 1u64
+    }
+    if direct {
+        out.push_bytes(raw)
+        return
+    }
+
+    i = 0u64
+    while i < n {
+        let b0: u8 = raw[i]
+        if b0 == 0u8 {
+            out.push_byte(0xC0u8)
+            out.push_byte(0x80u8)
+            i += 1u64
+        } else if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if b0 < 0xE0u8 {
+            out.push_byte(b0)
+            out.push_byte(raw[i + 1u64])
+            i += 2u64
+        } else if b0 < 0xF0u8 {
+            out.push_byte(b0)
+            out.push_byte(raw[i + 1u64])
+            out.push_byte(raw[i + 2u64])
+            i += 3u64
+        } else {
+            let b1: u8 = raw[i + 1u64]
+            let b2: u8 = raw[i + 2u64]
+            let b3: u8 = raw[i + 3u64]
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            let adj: u32 = cp - 0x10000u32
+            let hi: u32 = adj >> 10u32
+            let lo: u32 = adj & 0x3FFu32
+            out.push_byte(0xEDu8)
+            out.push_byte((0xA0u32 | (hi >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (hi & 0x3Fu32)).to_u8())
+            out.push_byte(0xEDu8)
+            out.push_byte((0xB0u32 | (lo >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (lo & 0x3Fu32)).to_u8())
+            i += 4u64
+        }
+    }
+}
+
+/// Encode a standard UTF-8 Blood `str` into a DEX MUTF-8 byte vector (without trailing NUL).
+pub fn encode_mutf8(s: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    push_mutf8(mut out, s)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Count the number of UTF-16 code units represented by a valid standard UTF-8 string.
+pub fn utf16_len_of_utf8(s: [u8]) -> u32 {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let units: u32 = 0u32
+    while i < n {
+        let b: u8 = s[i]
+        if b < 0x80u8 {
+            units += 1u32
+            i += 1u64
+        } else if b < 0xE0u8 {
+            units += 1u32
+            i += 2u64
+        } else if b < 0xF0u8 {
+            units += 1u32
+            i += 3u64
+        } else {
+            units += 2u32
+            i += 4u64
+        }
+    }
+    units
+}
+
+priv fn next_mutf8_utf16_unit(bytes: [u8], pos: u64) -> (u16, u64) {
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        (b0.to_u16(), pos + 1u64)
+    } else if b0 < 0xE0u8 {
+        let b1: u8 = bytes[pos + 1u64]
+        let u: u16 = ((b0 & 0x1Fu8).to_u16() << 6u16) | (b1 & 0x3Fu8).to_u16()
+        (u, pos + 2u64)
+    } else {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let u: u16 = ((b0 & 0x0Fu8).to_u16() << 12u16)
+            | ((b1 & 0x3Fu8).to_u16() << 6u16)
+            | (b2 & 0x3Fu8).to_u16()
+        (u, pos + 3u64)
+    }
+}
+
+/// Compare two valid MUTF-8 byte slices in canonical DEX `string_ids` order
+/// (unsigned UTF-16 code-unit lexicographic order, zero heap allocations).
+pub fn compare_mutf8_utf16(a: [u8], b: [u8]) -> Ordering {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    while ia < na && ib < nb {
+        let (ua, na_next): (u16, u64) = next_mutf8_utf16_unit(a, ia)
+        let (ub, nb_next): (u16, u64) = next_mutf8_utf16_unit(b, ib)
+        if ua < ub {
+            return .Less
+        }
+        if ua > ub {
+            return .Greater
+        }
+        ia = na_next
+        ib = nb_next
+    }
+    if ia < na {
+        .Greater
+    } else if ib < nb {
+        .Less
+    } else {
+        .Equal
+    }
+}

@@ -1,0 +1,10 @@
+/// Pure Blood Android Dalvik Executable (`.dex` v035–v041) zero-allocation binary codec,
+/// Dalvik bytecode disassembler, annotations/encoded-value parser, and canonical `.dex` writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, compatible with
+/// native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "android_dex"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

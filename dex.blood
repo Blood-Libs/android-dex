@@ -1,0 +1,677 @@
+/// Zero-allocation `@derive(Copy)` Android `.dex` view (`DexView`), all 6 core ID tables
+/// (`string_ids`, `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `class_defs`),
+/// `method_handle_item`, `TypeListIter`, `ClassDefIter`, binary search, and Java type helpers.
+namespace android_dex
+
+/// Zero-allocation view over a single DEX `string_data_item`.
+@derive(Copy)
+pub struct StringDataView {
+    /// Declared UTF-16 code unit count from the leading `uleb128`.
+    pub utf16_size: u32
+    /// Raw MUTF-8 bytes (excluding the trailing `0x00` terminator).
+    priv bytes: [u8]
+    /// MUTF-8 classification (fast-path `DirectAscii` / `DirectUtf8` or `NeedsDecode`).
+    pub kind: Mutf8Kind
+}
+
+/// Raw MUTF-8 byte slice (without the trailing `0x00` terminator).
+@inline(always)
+pub fn StringDataView.raw_bytes(s: StringDataView) -> [u8] {
+    s.bytes
+}
+
+/// Returns `true` when `raw_bytes()` is already valid standard UTF-8 with zero transcoding needed.
+@inline(always)
+pub fn StringDataView.is_direct_utf8(s: StringDataView) -> bool {
+    match s.kind {
+        .DirectAscii | .DirectUtf8 => true,
+        .NeedsDecode | .Invalid { .. } => false,
+    }
+}
+
+/// Byte length of the raw MUTF-8 representation (excluding trailing NUL).
+@inline(always)
+pub fn StringDataView.raw_len(s: StringDataView) -> u64 {
+    s.bytes.len()
+}
+
+/// Decode into a caller-supplied UTF-8 buffer with zero heap allocations.
+@inline(always)
+pub fn StringDataView.decode_into(s: StringDataView, mut out: [u8]) -> u64 fails { DexError } {
+    decode_mutf8_into(s.bytes, mut out)?
+}
+
+/// Decode into an owned standard UTF-8 Blood `str`.
+pub fn StringDataView.decode(s: StringDataView) -> str fails { DexError } {
+    decode_mutf8(s.bytes)?
+}
+
+/// Single 12-byte entry from `proto_ids`.
+@derive(Copy, Eq, Show)
+pub struct ProtoIdItem {
+    pub shorty_idx: u32
+    pub return_type_idx: u32
+    pub parameters_off: u32
+}
+
+/// Single 8-byte entry from `field_ids`.
+@derive(Copy, Eq, Show)
+pub struct FieldIdItem {
+    pub class_idx: u16
+    pub type_idx: u16
+    pub name_idx: u32
+}
+
+/// Single 8-byte entry from `method_ids`.
+@derive(Copy, Eq, Show)
+pub struct MethodIdItem {
+    pub class_idx: u16
+    pub proto_idx: u16
+    pub name_idx: u32
+}
+
+/// Single 32-byte entry from `class_defs`.
+@derive(Copy, Eq, Show)
+pub struct ClassDefItem {
+    pub class_idx: u32
+    pub access_flags: AccessFlags
+    pub superclass_idx: u32
+    pub interfaces_off: u32
+    pub source_file_idx: u32
+    pub annotations_off: u32
+    pub class_data_off: u32
+    pub static_values_off: u32
+}
+
+/// Returns `.Some(type_idx)` if this class has a superclass (`superclass_idx != NO_INDEX`).
+@inline(always)
+pub fn ClassDefItem.superclass(c: ClassDefItem) -> Option<u32> {
+    if c.superclass_idx == NO_INDEX { .None } else { .Some(c.superclass_idx) }
+}
+
+/// Returns `.Some(string_idx)` if this class records a source file (`source_file_idx != NO_INDEX`).
+@inline(always)
+pub fn ClassDefItem.source_file(c: ClassDefItem) -> Option<u32> {
+    if c.source_file_idx == NO_INDEX { .None } else { .Some(c.source_file_idx) }
+}
+
+/// DEX `method_handle_type` discriminator (DEX v039+).
+@derive(Copy, Eq, Show)
+pub enum MethodHandleType {
+    StaticPut,
+    StaticGet,
+    InstancePut,
+    InstanceGet,
+    InvokeStatic,
+    InvokeInstance,
+    InvokeConstructor,
+    InvokeDirect,
+    InvokeInterface,
+}
+
+pub fn MethodHandleType.from_u16(code: u16) -> MethodHandleType fails { DexError } {
+    match code {
+        0x00u16 => .StaticPut,
+        0x01u16 => .StaticGet,
+        0x02u16 => .InstancePut,
+        0x03u16 => .InstanceGet,
+        0x04u16 => .InvokeStatic,
+        0x05u16 => .InvokeInstance,
+        0x06u16 => .InvokeConstructor,
+        0x07u16 => .InvokeDirect,
+        0x08u16 => .InvokeInterface,
+        _ => fail .InvalidMethodHandleType { code },
+    }
+}
+
+/// Single 8-byte entry from `method_handles` (`TYPE_METHOD_HANDLE_ITEM`).
+@derive(Copy, Eq, Show)
+pub struct MethodHandleItem {
+    pub handle_type: MethodHandleType
+    pub field_or_method_id: u16
+}
+
+/// Zero-allocation iterator over a DEX `type_list` (`size: u32` followed by `u16[size]`).
+@derive(Copy)
+pub struct TypeListIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u32
+}
+
+/// Empty `TypeListIter`.
+@inline(always)
+pub fn TypeListIter.empty(endian: Endian) -> TypeListIter {
+    TypeListIter { data: [], endian, pos: 0u64, remaining: 0u32 }
+}
+
+/// Remaining `type_idx` entries in this `type_list`.
+@inline(always)
+pub fn TypeListIter.remaining(it: TypeListIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next `type_idx: u16` from this `type_list` (zero heap allocations).
+@inline(always)
+pub fn TypeListIter.next(mut it: TypeListIter) -> Option<u16> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let idx: u16 = load_u16_endian(it.data, it.pos, it.endian)
+    it.pos += 2u64
+    it.remaining -= 1u32
+    .Some(idx)
+}
+
+/// Zero-allocation iterator over all `class_def_item` entries in a `DexView`.
+@derive(Copy)
+pub struct ClassDefIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u32
+}
+
+/// Remaining `class_def_item` entries.
+@inline(always)
+pub fn ClassDefIter.remaining(it: ClassDefIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next `ClassDefItem` with zero heap allocations.
+@inline(always)
+pub fn ClassDefIter.next(mut it: ClassDefIter) -> Option<ClassDefItem> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let p: u64 = it.pos
+    let e: Endian = it.endian
+    let item: ClassDefItem = ClassDefItem {
+        class_idx: load_u32_endian(it.data, p, e),
+        access_flags: AccessFlags { bits: load_u32_endian(it.data, p + 4u64, e) },
+        superclass_idx: load_u32_endian(it.data, p + 8u64, e),
+        interfaces_off: load_u32_endian(it.data, p + 12u64, e),
+        source_file_idx: load_u32_endian(it.data, p + 16u64, e),
+        annotations_off: load_u32_endian(it.data, p + 20u64, e),
+        class_data_off: load_u32_endian(it.data, p + 24u64, e),
+        static_values_off: load_u32_endian(it.data, p + 28u64, e),
+    }
+    it.pos = p + 32u64
+    it.remaining -= 1u32
+    .Some(item)
+}
+
+/// Zero-allocation, `@derive(Copy)` view over an Android `.dex` binary image (`[u8]`).
+///
+/// Validates header structure, section bounds, and checksums according to `ParseOptions`
+/// on `open()`, then provides O(1) random access and zero-allocation iterators across
+/// every DEX section.
+@derive(Copy)
+pub struct DexView {
+    priv data: [u8]
+    priv version: DexVersion
+    priv endian: Endian
+    priv map_off: u32
+    priv string_ids_size: u32
+    priv string_ids_off: u32
+    priv type_ids_size: u32
+    priv type_ids_off: u32
+    priv proto_ids_size: u32
+    priv proto_ids_off: u32
+    priv field_ids_size: u32
+    priv field_ids_off: u32
+    priv method_ids_size: u32
+    priv method_ids_off: u32
+    priv class_defs_size: u32
+    priv class_defs_off: u32
+    priv data_size: u32
+    priv data_off: u32
+}
+
+/// Open a `.dex` image with configurable validation options (`ParseOptions`).
+///
+/// Performs zero heap allocations.
+pub fn DexView.open_with_options(data: [u8], opts: ParseOptions) -> DexView fails { DexError } {
+    let hdr: DexHeader = parse_header_with_options(data, opts)?
+    let slice: [u8] = data[0u64..hdr.file_size.to_u64()]
+    DexView {
+        data: slice,
+        version: hdr.version,
+        endian: hdr.endian,
+        map_off: hdr.map_off,
+        string_ids_size: hdr.string_ids_size,
+        string_ids_off: hdr.string_ids_off,
+        type_ids_size: hdr.type_ids_size,
+        type_ids_off: hdr.type_ids_off,
+        proto_ids_size: hdr.proto_ids_size,
+        proto_ids_off: hdr.proto_ids_off,
+        field_ids_size: hdr.field_ids_size,
+        field_ids_off: hdr.field_ids_off,
+        method_ids_size: hdr.method_ids_size,
+        method_ids_off: hdr.method_ids_off,
+        class_defs_size: hdr.class_defs_size,
+        class_defs_off: hdr.class_defs_off,
+        data_size: hdr.data_size,
+        data_off: hdr.data_off,
+    }
+}
+
+/// Open a `.dex` image with strict verification (Adler-32 + SHA-1 + exact file size).
+pub fn DexView.open(data: [u8]) -> DexView fails { DexError } {
+    DexView.open_with_options(data, ParseOptions.strict())?
+}
+
+/// Open a `.dex` image with standard verification (Adler-32 + file size, matching `dex 0.5.0`).
+pub fn DexView.open_standard(data: [u8]) -> DexView fails { DexError } {
+    DexView.open_with_options(data, ParseOptions.standard())?
+}
+
+/// Return the underlying bounded `.dex` byte slice (`0..file_size`).
+@inline(always)
+pub fn DexView.bytes(dex: DexView) -> [u8] {
+    dex.data
+}
+
+/// Return the parsed `DexVersion`.
+@inline(always)
+pub fn DexView.version(dex: DexView) -> DexVersion {
+    dex.version
+}
+
+/// Return the detected `Endian` (`Little` or `Big`).
+@inline(always)
+pub fn DexView.endian(dex: DexView) -> Endian {
+    dex.endian
+}
+
+/// Re-read the full 112-byte `DexHeader` directly from `dex.bytes()` (zero heap allocs).
+pub fn DexView.header(dex: DexView) -> DexHeader fails { DexError } {
+    parse_header_with_options(dex.data, ParseOptions.fast())?
+}
+
+@inline(always)
+pub fn DexView.string_count(dex: DexView) -> u32 { dex.string_ids_size }
+@inline(always)
+pub fn DexView.type_count(dex: DexView) -> u32 { dex.type_ids_size }
+@inline(always)
+pub fn DexView.proto_count(dex: DexView) -> u32 { dex.proto_ids_size }
+@inline(always)
+pub fn DexView.field_count(dex: DexView) -> u32 { dex.field_ids_size }
+@inline(always)
+pub fn DexView.method_count(dex: DexView) -> u32 { dex.method_ids_size }
+@inline(always)
+pub fn DexView.class_def_count(dex: DexView) -> u32 { dex.class_defs_size }
+@inline(always)
+pub fn DexView.data_off(dex: DexView) -> u32 { dex.data_off }
+@inline(always)
+pub fn DexView.data_size(dex: DexView) -> u32 { dex.data_size }
+@inline(always)
+pub fn DexView.map_off(dex: DexView) -> u32 { dex.map_off }
+
+/// Check whether `offset` falls within the header's `[data_off, data_off + data_size)` section.
+@inline(always)
+pub fn DexView.is_in_data_section(dex: DexView, offset: u32) -> bool {
+    let off64: u64 = offset.to_u64()
+    let start: u64 = dex.data_off.to_u64()
+    let end: u64 = start + dex.data_size.to_u64()
+    off64 >= start && off64 < end
+}
+
+/// Validate that `offset` is inside the data section, failing with `OffsetOutOfDataSection` otherwise.
+@inline(always)
+pub fn DexView.check_data_offset(dex: DexView, offset: u32) fails { DexError } {
+    if !dex.is_in_data_section(offset) {
+        fail .OffsetOutOfDataSection { offset }
+    }
+}
+
+/// Read the `string_data_item` referenced by `string_idx` with a single-pass ASCII fast path
+/// and zero heap allocations.
+pub fn DexView.string_at(dex: DexView, idx: u32) -> StringDataView fails { DexError } {
+    if idx >= dex.string_ids_size {
+        fail .InvalidIndex { section: .StringIds, index: idx, count: dex.string_ids_size }
+    }
+    let id_off: u64 = dex.string_ids_off.to_u64() + idx.to_u64() * 4u64
+    let data_off: u32 = load_u32_endian(dex.data, id_off, dex.endian)
+    if !dex.is_in_data_section(data_off) {
+        fail .OffsetOutOfDataSection { offset: data_off }
+    }
+    let leb: LebU32 = read_uleb128(dex.data, data_off.to_u64())?
+    let start: u64 = leb.next
+    let n: u64 = dex.data.len()
+    let pos: u64 = start
+    let ascii: bool = true
+    while pos < n {
+        let b: u8 = dex.data[pos]
+        if b == 0u8 {
+            break
+        }
+        if b >= 0x80u8 {
+            ascii = false
+        }
+        pos += 1u64
+    }
+    if pos >= n {
+        fail .MissingStringTerminator { offset: start }
+    }
+    let slice: [u8] = dex.data[start..pos]
+    let kind: Mutf8Kind = if ascii {
+        .DirectAscii
+    } else {
+        let k: Mutf8Kind = classify_mutf8(slice)
+        match k {
+            .Invalid { offset } => fail .InvalidMutf8 { offset: start + offset },
+            _ => k,
+        }
+    }
+    StringDataView {
+        utf16_size: leb.value,
+        bytes: slice,
+        kind,
+    }
+}
+
+/// Decode the string at `idx` into an owned UTF-8 `str`.
+pub fn DexView.string_str(dex: DexView, idx: u32) -> str fails { DexError } {
+    let sv: StringDataView = dex.string_at(idx)?
+    sv.decode()?
+}
+
+/// Return the `descriptor_idx` (`string_ids` index) for `type_ids[type_idx]`.
+@inline(always)
+pub fn DexView.type_string_id(dex: DexView, type_idx: u32) -> u32 fails { DexError } {
+    if type_idx >= dex.type_ids_size {
+        fail .InvalidIndex { section: .TypeIds, index: type_idx, count: dex.type_ids_size }
+    }
+    let off: u64 = dex.type_ids_off.to_u64() + type_idx.to_u64() * 4u64
+    load_u32_endian(dex.data, off, dex.endian)
+}
+
+/// Resolve `type_ids[type_idx]` to its zero-alloc `StringDataView` descriptor.
+@inline(always)
+pub fn DexView.type_descriptor(dex: DexView, type_idx: u32) -> StringDataView fails { DexError } {
+    let sid: u32 = dex.type_string_id(type_idx)?
+    dex.string_at(sid)?
+}
+
+/// Resolve `type_ids[type_idx]` to an owned UTF-8 descriptor `str`.
+pub fn DexView.type_descriptor_str(dex: DexView, type_idx: u32) -> str fails { DexError } {
+    let sv: StringDataView = dex.type_descriptor(type_idx)?
+    sv.decode()?
+}
+
+/// Read `proto_ids[proto_idx]` with zero heap allocations.
+@inline(always)
+pub fn DexView.proto_at(dex: DexView, proto_idx: u32) -> ProtoIdItem fails { DexError } {
+    if proto_idx >= dex.proto_ids_size {
+        fail .InvalidIndex { section: .ProtoIds, index: proto_idx, count: dex.proto_ids_size }
+    }
+    let off: u64 = dex.proto_ids_off.to_u64() + proto_idx.to_u64() * 12u64
+    ProtoIdItem {
+        shorty_idx: load_u32_endian(dex.data, off, dex.endian),
+        return_type_idx: load_u32_endian(dex.data, off + 4u64, dex.endian),
+        parameters_off: load_u32_endian(dex.data, off + 8u64, dex.endian),
+    }
+}
+
+/// Read a `type_list` at `offset` (returns an empty iterator when `offset == 0`).
+pub fn DexView.type_list_at(dex: DexView, offset: u32) -> TypeListIter fails { DexError } {
+    if offset == 0u32 {
+        return TypeListIter.empty(dex.endian)
+    }
+    dex.check_data_offset(offset)?
+    let off64: u64 = offset.to_u64()
+    let count: u32 = read_u32_at(dex.data, off64, dex.endian)?
+    let items_off: u64 = off64 + 4u64
+    let needed: u64 = count.to_u64() * 2u64
+    if items_off > dex.data.len() || needed > dex.data.len() - items_off {
+        fail .InvalidSectionBounds { section: .TypeList, offset, size: count }
+    }
+    TypeListIter {
+        data: dex.data,
+        endian: dex.endian,
+        pos: items_off,
+        remaining: count,
+    }
+}
+
+/// Zero-alloc iterator over the parameter `type_idx` values of `proto`.
+@inline(always)
+pub fn DexView.proto_params(dex: DexView, proto: ProtoIdItem) -> TypeListIter fails { DexError } {
+    dex.type_list_at(proto.parameters_off)?
+}
+
+/// Read `field_ids[field_idx]` with zero heap allocations.
+@inline(always)
+pub fn DexView.field_at(dex: DexView, field_idx: u32) -> FieldIdItem fails { DexError } {
+    if field_idx >= dex.field_ids_size {
+        fail .InvalidIndex { section: .FieldIds, index: field_idx, count: dex.field_ids_size }
+    }
+    let off: u64 = dex.field_ids_off.to_u64() + field_idx.to_u64() * 8u64
+    FieldIdItem {
+        class_idx: load_u16_endian(dex.data, off, dex.endian),
+        type_idx: load_u16_endian(dex.data, off + 2u64, dex.endian),
+        name_idx: load_u32_endian(dex.data, off + 4u64, dex.endian),
+    }
+}
+
+/// Read `method_ids[method_idx]` with zero heap allocations.
+@inline(always)
+pub fn DexView.method_at(dex: DexView, method_idx: u32) -> MethodIdItem fails { DexError } {
+    if method_idx >= dex.method_ids_size {
+        fail .InvalidIndex { section: .MethodIds, index: method_idx, count: dex.method_ids_size }
+    }
+    let off: u64 = dex.method_ids_off.to_u64() + method_idx.to_u64() * 8u64
+    MethodIdItem {
+        class_idx: load_u16_endian(dex.data, off, dex.endian),
+        proto_idx: load_u16_endian(dex.data, off + 2u64, dex.endian),
+        name_idx: load_u32_endian(dex.data, off + 4u64, dex.endian),
+    }
+}
+
+/// Read `class_defs[class_def_idx]` with zero heap allocations.
+@inline(always)
+pub fn DexView.class_def_at(dex: DexView, idx: u32) -> ClassDefItem fails { DexError } {
+    if idx >= dex.class_defs_size {
+        fail .InvalidIndex { section: .ClassDefs, index: idx, count: dex.class_defs_size }
+    }
+    let p: u64 = dex.class_defs_off.to_u64() + idx.to_u64() * 32u64
+    let e: Endian = dex.endian
+    ClassDefItem {
+        class_idx: load_u32_endian(dex.data, p, e),
+        access_flags: AccessFlags { bits: load_u32_endian(dex.data, p + 4u64, e) },
+        superclass_idx: load_u32_endian(dex.data, p + 8u64, e),
+        interfaces_off: load_u32_endian(dex.data, p + 12u64, e),
+        source_file_idx: load_u32_endian(dex.data, p + 16u64, e),
+        annotations_off: load_u32_endian(dex.data, p + 20u64, e),
+        class_data_off: load_u32_endian(dex.data, p + 24u64, e),
+        static_values_off: load_u32_endian(dex.data, p + 28u64, e),
+    }
+}
+
+/// Zero-alloc iterator over every `ClassDefItem` in `class_defs`.
+@inline(always)
+pub fn DexView.class_defs(dex: DexView) -> ClassDefIter {
+    ClassDefIter {
+        data: dex.data,
+        endian: dex.endian,
+        pos: dex.class_defs_off.to_u64(),
+        remaining: dex.class_defs_size,
+    }
+}
+
+/// Zero-alloc iterator over the implemented interface `type_idx` values of `cls`.
+@inline(always)
+pub fn DexView.interfaces_of(dex: DexView, cls: ClassDefItem) -> TypeListIter fails { DexError } {
+    dex.type_list_at(cls.interfaces_off)?
+}
+
+/// Zero-alloc iterator over the DEX `map_list`.
+@inline(always)
+pub fn DexView.map_list(dex: DexView) -> MapListIter fails { DexError } {
+    MapListIter.new(dex.data, dex.map_off, dex.endian)?
+}
+
+/// Find the `MapItem` matching `item_type` in `map_list` (zero heap allocations).
+pub fn DexView.find_map_item(dex: DexView, item_type: MapItemType) -> Option<MapItem> fails { DexError } {
+    let it: MapListIter = dex.map_list()?
+    loop {
+        match it.next()? {
+            .Some(item) => {
+                if item.item_type == item_type {
+                    return .Some(item)
+                }
+            },
+            .None => return .None,
+        }
+    }
+}
+
+/// Read `method_handles[idx]` via the `map_list` `TYPE_METHOD_HANDLE_ITEM` entry.
+pub fn DexView.method_handle_at(dex: DexView, idx: u32) -> MethodHandleItem fails { DexError } {
+    let .Some(mi) = dex.find_map_item(.MethodHandleItem)? else {
+        fail .InvalidIndex { section: .MethodHandles, index: idx, count: 0u32 }
+    }
+    if idx >= mi.size {
+        fail .InvalidIndex { section: .MethodHandles, index: idx, count: mi.size }
+    }
+    let off: u64 = mi.offset.to_u64() + idx.to_u64() * 8u64
+    let raw_type: u16 = read_u16_at(dex.data, off, dex.endian)?
+    let handle_type: MethodHandleType = MethodHandleType.from_u16(raw_type)?
+    let field_or_method_id: u16 = read_u16_at(dex.data, off + 4u64, dex.endian)?
+    MethodHandleItem { handle_type, field_or_method_id }
+}
+
+/// Binary-search `string_ids` for an exact MUTF-8 byte sequence (canonical DEX UTF-16 order, 0 allocs).
+pub fn DexView.find_string_id_mutf8(dex: DexView, target_mutf8: [u8]) -> Option<u32> fails { DexError } {
+    if dex.string_ids_size == 0u32 {
+        return .None
+    }
+    let lo: u32 = 0u32
+    let hi: u32 = dex.string_ids_size
+    while lo < hi {
+        let mid: u32 = lo + ((hi - lo) >> 1u32)
+        let sv: StringDataView = dex.string_at(mid)?
+        match compare_mutf8_utf16(sv.raw_bytes(), target_mutf8) {
+            .Equal => return .Some(mid),
+            .Less => lo = mid + 1u32,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Binary-search `type_ids` for the `type_idx` pointing to `descriptor_string_id` (0 allocs).
+pub fn DexView.find_type_id_by_string(dex: DexView, string_id: u32) -> Option<u32> fails { DexError } {
+    if dex.type_ids_size == 0u32 {
+        return .None
+    }
+    let lo: u32 = 0u32
+    let hi: u32 = dex.type_ids_size
+    while lo < hi {
+        let mid: u32 = lo + ((hi - lo) >> 1u32)
+        let sid: u32 = dex.type_string_id(mid)?
+        if sid == string_id {
+            return .Some(mid)
+        }
+        if sid < string_id {
+            lo = mid + 1u32
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Find a `ClassDefItem` by its smali/JVM type descriptor (e.g. `"Ljava/lang/String;"`), 0 allocs.
+pub fn DexView.find_class_def(dex: DexView, descriptor_mutf8: [u8]) -> Option<ClassDefItem> fails { DexError } {
+    let .Some(sid) = dex.find_string_id_mutf8(descriptor_mutf8)? else {
+        return .None
+    }
+    let .Some(tid) = dex.find_type_id_by_string(sid)? else {
+        return .None
+    }
+    let it: ClassDefIter = dex.class_defs()
+    loop {
+        let .Some(cls) = it.next() else { return .None }
+        if cls.class_idx == tid {
+            return .Some(cls)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DEX Type Descriptor Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `desc` is a DEX primitive type descriptor (`Z B S C I J F D V`).
+pub fn is_primitive_descriptor(desc: [u8]) -> bool {
+    if desc.len() != 1u64 {
+        return false
+    }
+    let b: u8 = desc[0]
+    b == 'Z' || b == 'B' || b == 'S' || b == 'C' || b == 'I' || b == 'J' || b == 'F' || b == 'D' || b == 'V'
+}
+
+/// Returns `true` if `desc` is a DEX class descriptor (`L...;`).
+pub fn is_class_descriptor(desc: [u8]) -> bool {
+    desc.len() >= 3u64 && desc[0] == 'L' && desc[desc.len() - 1u64] == ';'
+}
+
+/// Returns `true` if `desc` is a DEX array descriptor (`[...`).
+pub fn is_array_descriptor(desc: [u8]) -> bool {
+    desc.len() >= 2u64 && desc[0] == '['
+}
+
+/// Count leading `[` array dimensions (`0` for non-arrays).
+pub fn array_dimensions(desc: [u8]) -> u32 {
+    let i: u64 = 0u64
+    let n: u64 = desc.len()
+    while i < n && desc[i] == '[' {
+        i += 1u64
+    }
+    i.to_u32()
+}
+
+/// Convert a DEX type descriptor (e.g. `"[Ljava/lang/String;"`) to Java source syntax (`"java.lang.String[]"`).
+pub fn descriptor_to_java_name(desc: [u8]) -> str fails { DexError } {
+    let dims: u32 = array_dimensions(desc)
+    let base_off: u64 = dims.to_u64()
+    if base_off >= desc.len() {
+        fail .InvalidMutf8 { offset: 0u64 }
+    }
+    let base: [u8] = desc[base_off..desc.len()]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(desc.len() + dims.to_u64() * 2u64 + 8u64)
+    if base.len() == 1u64 {
+        let b: u8 = base[0]
+        if b == 'Z' { out.push_str("boolean") }
+        else if b == 'B' { out.push_str("byte") }
+        else if b == 'S' { out.push_str("short") }
+        else if b == 'C' { out.push_str("char") }
+        else if b == 'I' { out.push_str("int") }
+        else if b == 'J' { out.push_str("long") }
+        else if b == 'F' { out.push_str("float") }
+        else if b == 'D' { out.push_str("double") }
+        else if b == 'V' { out.push_str("void") }
+        else { fail .InvalidMutf8 { offset: base_off } }
+    } else if is_class_descriptor(base) {
+        let i: u64 = 1u64
+        let end: u64 = base.len() - 1u64
+        while i < end {
+            let b: u8 = base[i]
+            if b == '/' { out.push_byte('.') } else { out.push_byte(b) }
+            i += 1u64
+        }
+    } else {
+        fail .InvalidMutf8 { offset: base_off }
+    }
+    let d: u32 = 0u32
+    while d < dims {
+        out.push_str("[]")
+        d += 1u32
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { at } => fail .InvalidMutf8 { offset: at },
+    }
+}

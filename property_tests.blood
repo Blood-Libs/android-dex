@@ -1,0 +1,441 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property tests,
+/// and zero-trap fuzz / prefix-truncation / mutation resilience tests for `android_dex`.
+namespace android_dex
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs (LE + BE + All Iterators)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_dex_walk(data: [u8]) -> (u64, u64, u64, u64, u64) fails { DexError } {
+    let dex: DexView = DexView.open(data)?
+    let acc: u64 = dex.version().number().to_u64()
+
+    // MapListIter (0 allocs)
+    let map_it: MapListIter = dex.map_list()?
+    let map_count: u64 = 0u64
+    loop {
+        match map_it.next()? {
+            .Some(mi) => {
+                map_count += 1u64
+                acc = acc * 31u64 + mi.item_type.to_u16().to_u64() + mi.size.to_u64() + mi.offset.to_u64()
+            },
+            .None => break,
+        }
+    }
+
+    // ClassDefIter + TypeListIter + ClassDataView + EncodedFieldIter + EncodedMethodIter
+    // + CodeItemView + TryItemIter + CatchHandlerIter + DalvikInsnIter + AnnotationsDirectoryView
+    // + skip_encoded_value + decode_mutf8_into (ALL 0 allocs!)
+    let cls_it: ClassDefIter = dex.class_defs()
+    let class_count: u64 = 0u64
+    let field_count: u64 = 0u64
+    let method_count: u64 = 0u64
+    let insn_count: u64 = 0u64
+    let str_buf: [u8; 256] = [0u8; 256]
+
+    loop {
+        let .Some(cls) = cls_it.next() else { break }
+        class_count += 1u64
+        let cdesc: StringDataView = dex.type_descriptor(cls.class_idx)?
+        let clen: u64 = cdesc.decode_into(mut str_buf[0u64..256u64])?
+        acc = acc * 31u64 + clen + cls.access_flags.raw().to_u64()
+
+        if cls.superclass() is .Some(sup) {
+            let sdesc: StringDataView = dex.type_descriptor(sup)?
+            acc = acc * 31u64 + sdesc.raw_len()
+        }
+        if cls.source_file() is .Some(sf) {
+            let sfv: StringDataView = dex.string_at(sf)?
+            acc = acc * 31u64 + sfv.raw_len()
+        }
+
+        let if_it: TypeListIter = dex.interfaces_of(cls)?
+        loop {
+            let .Some(itid) = if_it.next() else { break }
+            let idesc: StringDataView = dex.type_descriptor(itid.to_u32())?
+            acc = acc * 31u64 + idesc.raw_len()
+        }
+
+        if cls.annotations_off != 0u32 {
+            let adir: AnnotationsDirectoryView = AnnotationsDirectoryView.parse(dex, cls.annotations_off)?
+            let aset: OffsetListIter = dex.annotation_set_offsets(adir.class_annotations_off)?
+            loop {
+                let .Some(aoff) = aset.next() else { break }
+                acc = acc * 31u64 + aoff.to_u64()
+            }
+        }
+
+        if cls.static_values_off != 0u32 {
+            let raw: [u8] = dex.bytes()
+            let cnt_leb: LebU32 = read_uleb128(raw, cls.static_values_off.to_u64())?
+            let p: u64 = cnt_leb.next
+            let vi: u32 = 0u32
+            while vi < cnt_leb.value {
+                p = skip_encoded_value(raw, p, 0u32)?
+                vi += 1u32
+            }
+            acc = acc * 31u64 + p
+        }
+
+        if cls.class_data_off != 0u32 {
+            let cd: ClassDataView = ClassDataView.parse(dex, cls.class_data_off)?
+
+            let sf_it: EncodedFieldIter = cd.static_fields()
+            loop {
+                let .Some(ef) = sf_it.next()? else { break }
+                field_count += 1u64
+                let fid: FieldIdItem = dex.field_at(ef.field_idx)?
+                acc = acc * 31u64 + dex.string_at(fid.name_idx)?.raw_len()
+            }
+
+            let inf_it: EncodedFieldIter = cd.instance_fields()
+            loop {
+                let .Some(ef) = inf_it.next()? else { break }
+                field_count += 1u64
+                let fid: FieldIdItem = dex.field_at(ef.field_idx)?
+                acc = acc * 31u64 + dex.string_at(fid.name_idx)?.raw_len()
+            }
+
+            let dm_it: EncodedMethodIter = cd.direct_methods()
+            loop {
+                let .Some(em) = dm_it.next()? else { break }
+                method_count += 1u64
+                let mid: MethodIdItem = dex.method_at(em.method_idx)?
+                let proto: ProtoIdItem = dex.proto_at(mid.proto_idx.to_u32())?
+                let pm_it: TypeListIter = dex.proto_params(proto)?
+                loop {
+                    let .Some(pt) = pm_it.next() else { break }
+                    acc = acc * 31u64 + pt.to_u64()
+                }
+                if em.code_off != 0u32 {
+                    let code: CodeItemView = CodeItemView.parse(dex, em.code_off)?
+                    let ins_it: DalvikInsnIter = code.instructions()
+                    loop {
+                        let .Some(ins) = ins_it.next()? else { break }
+                        insn_count += 1u64
+                        acc = acc * 31u64 + ins.opcode.to_u64() + ins.pc.to_u64()
+                    }
+                }
+            }
+
+            let vm_it: EncodedMethodIter = cd.virtual_methods()
+            loop {
+                let .Some(em) = vm_it.next()? else { break }
+                method_count += 1u64
+                if em.code_off != 0u32 {
+                    let code: CodeItemView = CodeItemView.parse(dex, em.code_off)?
+                    let ins_it: DalvikInsnIter = code.instructions()
+                    loop {
+                        let .Some(ins) = ins_it.next()? else { break }
+                        insn_count += 1u64
+                        acc = acc * 31u64 + ins.opcode.to_u64()
+                    }
+                    let tr_it: TryItemIter = code.tries()
+                    loop {
+                        let .Some(tr) = tr_it.next() else { break }
+                        let ch_it: CatchHandlerIter = code.catch_handlers_for(tr.handler_off)?
+                        loop {
+                            let .Some(ch) = ch_it.next()? else { break }
+                            acc = acc * 31u64 + ch.addr.to_u64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Binary search also proven 0 allocs!
+    let found: Option<ClassDefItem> = dex.find_class_def("Lcom/example/Hello;")?
+    if found.is_some() { acc += 1u64 }
+
+    (map_count, class_count, field_count, method_count, insn_count)
+}
+
+test "budget_zero_alloc_full_dex_walk_le" {
+    let raw: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let res: (u64, u64, u64, u64, u64) = zero_alloc_full_dex_walk(raw.view_of())?
+    assert res.0 >= 12u64 // map items
+    assert res.1 == 2u64  // classes
+    assert res.2 == 4u64  // fields
+    assert res.3 == 4u64  // methods
+    assert res.4 == 7u64  // 2 insns in <init> + 5 insns in greet
+}
+
+test "budget_zero_alloc_full_dex_walk_be" {
+    let raw: Vec<u8> = build_rich_dex(.V039, .Big)?
+    let res: (u64, u64, u64, u64, u64) = zero_alloc_full_dex_walk(raw.view_of())?
+    assert res.0 >= 12u64
+    assert res.1 == 2u64
+    assert res.2 == 4u64
+    assert res.3 == 4u64
+    assert res.4 == 7u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+test "prop_leb128_u32_i32_p1_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tier: u64 = t.pick(5u64)
+    let uval: u32 = if tier == 0u64 {
+        t.pick(128u64).to_u32()
+    } else if tier == 1u64 {
+        (128u64 + t.pick(16256u64)).to_u32()
+    } else if tier == 2u64 {
+        (16384u64 + t.pick(2000000u64)).to_u32()
+    } else if tier == 3u64 {
+        (0x1000_0000u64 + t.pick(0xEFFF_FFFFu64)).to_u32()
+    } else {
+        0xFFFF_FFFFu32
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_uleb128(mut b, uval)
+    assert b.len() == uleb128_len(uval)
+    let dec_u: LebU32 = read_uleb128(b.view_of(), 0u64)?
+    assert dec_u.value == uval && dec_u.next == b.len()
+
+    let neg: bool = t.pick(2u64) == 1u64
+    let mag: u32 = (t.pick(0x7FFF_FFFFu64)).to_u32()
+    let sval: i32 = if neg { -(mag.to_i32()) - 1i32 } else { mag.to_i32() }
+    let bs: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_sleb128(mut bs, sval)
+    let dec_s: LebI32 = read_sleb128(bs.view_of(), 0u64)?
+    assert dec_s.value == sval && dec_s.next == bs.len()
+
+    let opt: Option<u32> = if t.pick(4u64) == 0u64 { .None } else { .Some(t.pick(1000000u64).to_u32()) }
+    let bp: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_uleb128p1(mut bp, opt)?
+    let dec_p: LebOptU32 = read_uleb128p1(bp.view_of(), 0u64)?
+    assert dec_p.value == opt && dec_p.next == bp.len()
+}
+
+test "prop_mutf8_roundtrip_ascii_bmp_nul_and_supplementary" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(24u64)
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        let kind: u64 = t.pick(5u64)
+        if kind == 0u64 {
+            sb.push_byte((1u64 + t.pick(126u64)).to_u8())
+        } else if kind == 1u64 {
+            sb.push_byte(0u8)
+        } else if kind == 2u64 {
+            // 2-byte UTF-8 (U+0080..U+07FF)
+            let cp: u32 = 0x80u32 + t.pick(0x780u64).to_u32()
+            sb.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            sb.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if kind == 3u64 {
+            // 3-byte BMP non-surrogate (U+0800..U+D7FF or U+E000..U+FFFF)
+            let cp: u32 = if t.pick(2u64) == 0u64 {
+                0x0800u32 + t.pick(0xD000u64).to_u32()
+            } else {
+                0xE000u32 + t.pick(0x2000u64).to_u32()
+            }
+            sb.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            sb.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            sb.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            // 4-byte supplementary (U+10000..U+10FFFF)
+            let cp: u32 = 0x10000u32 + t.pick(0x100000u64).to_u32()
+            sb.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            sb.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            sb.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            sb.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        i += 1u64
+    }
+    let original: str = sb.to_str()?
+    let encoded: Vec<u8> = encode_mutf8(original)
+    let decoded: str = decode_mutf8(encoded.view_of())?
+    assert decoded == original
+
+    let stack: [u8; 256] = [0u8; 256]
+    let wlen: u64 = decode_mutf8_into(encoded.view_of(), mut stack[0u64..256u64])?
+    let orig_bytes: [u8] = original
+    assert wlen == orig_bytes.len()
+}
+
+test "prop_encoded_value_scalar_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let kind: u64 = t.pick(12u64)
+    let val: EncodedValue = if kind == 0u64 {
+        .Byte((t.pick(256u64).to_i64() - 128i64).to_i8())
+    } else if kind == 1u64 {
+        .Short((t.pick(65536u64).to_i64() - 32768i64).to_i16())
+    } else if kind == 2u64 {
+        .Char(t.pick(65536u64).to_u16())
+    } else if kind == 3u64 {
+        .Int((t.pick(0x1_0000_0000u64).to_u32()).to_i32())
+    } else if kind == 4u64 {
+        let hi: u64 = t.pick(0x1_0000_0000u64) << 32u64
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        .Long((hi | lo).to_i64())
+    } else if kind == 5u64 {
+        .Float(t.pick(0x1_0000_0000u64).to_u32())
+    } else if kind == 6u64 {
+        let hi: u64 = t.pick(0x1_0000_0000u64) << 32u64
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        .Double(hi | lo)
+    } else if kind == 7u64 {
+        .String(t.pick(0x10_0000u64).to_u32())
+    } else if kind == 8u64 {
+        .Type(t.pick(65535u64).to_u32())
+    } else if kind == 9u64 {
+        .Field(t.pick(0x10_0000u64).to_u32())
+    } else if kind == 10u64 {
+        .Null
+    } else {
+        .Boolean(t.pick(2u64) == 1u64)
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_encoded_value(mut b, val)
+    let (dec, end_pos): (EncodedValue, u64) = parse_encoded_value_at(b.view_of(), 0u64, 0u32)?
+    assert end_pos == b.len()
+    assert dec == val
+}
+
+test "prop_dex_writer_variable_classes_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let endian: Endian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let ver: DexVersion = if t.pick(2u64) == 0u64 { .V035 } else { .V039 }
+    let w: DexWriter = DexWriter.with_config(ver, endian)
+
+    let n_classes: u64 = 1u64 + t.pick(4u64)
+    let ci: u64 = 0u64
+    while ci < n_classes {
+        let desc: str = "Lp/Cls${ci};"
+        let n_fields: u64 = t.pick(3u64)
+        let fspecs: Vec<FieldDefSpec> = []
+        let fi: u64 = 0u64
+        while fi < n_fields {
+            fspecs.push(FieldDefSpec {
+                name: "f_${fi}",
+                type_descriptor: if fi % 2u64 == 0u64 { "I" } else { "Ljava/lang/String;" },
+                access_flags: ACC_PRIVATE,
+            })
+            fi += 1u64
+        }
+        let n_methods: u64 = t.pick(3u64)
+        let mspecs: Vec<MethodDefSpec> = []
+        let mi: u64 = 0u64
+        while mi < n_methods {
+            mspecs.push(MethodDefSpec {
+                name: "m_${mi}",
+                return_type: "I",
+                param_types: if mi % 2u64 == 0u64 { ["I"] } else { [] },
+                access_flags: ACC_PUBLIC,
+                code: .Some(CodeSpec {
+                    registers_size: 2u16, ins_size: 2u16, outs_size: 0u16,
+                    insns: [0x0012u16, 0x000Fu16],
+                    tries: [], handlers: [],
+                }),
+            })
+            mi += 1u64
+        }
+        w.add_class(ClassDefSpec {
+            descriptor: move desc,
+            access_flags: ACC_PUBLIC,
+            superclass: .Some("Ljava/lang/Object;"),
+            interfaces: [],
+            source_file: .Some("Cls${ci}.java"),
+            static_fields: [],
+            instance_fields: move fspecs,
+            direct_methods: [],
+            virtual_methods: move mspecs,
+            static_values: [],
+            class_annotations: [],
+        })
+        ci += 1u64
+    }
+
+    let raw: Vec<u8> = w.finish()?
+    let dex: DexView = DexView.open(raw.view_of())?
+    assert dex.endian() == endian
+    assert dex.version() == ver
+    assert dex.class_def_count().to_u64() == n_classes
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz & Mutation Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(256u64)
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let slice: [u8] = buf.view_of()
+
+    // Must never trap on any parser entry point!
+    let _ = try { DexView.open(slice)? }
+    let _ = try { DexView.open_with_options(slice, ParseOptions.fast())? }
+    let _ = try { read_uleb128(slice, 0u64)? }
+    let _ = try { read_sleb128(slice, 0u64)? }
+    let _ = try { read_uleb128p1(slice, 0u64)? }
+    let _ = classify_mutf8(slice)
+    let _ = try { decode_mutf8(slice)? }
+    let _ = try { parse_encoded_value_at(slice, 0u64, 0u32)? }
+    let _ = try { skip_encoded_value(slice, 0u64, 0u32)? }
+    let ins_it: DalvikInsnIter = DalvikInsnIter.from_raw(slice, .Little)
+    let step: u64 = 0u64
+    while step < 64u64 {
+        let r: Result<Option<DalvikInsn>, DexError> = try { ins_it.next()? }
+        match r {
+            .Ok(.Some(_)) => step += 1u64,
+            _ => break,
+        }
+    }
+}
+
+test "fuzz_prefix_truncation_and_mutation_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let n: u64 = base.len()
+
+    // Prefix truncation at arbitrary cut point must return Err, never trap.
+    let cut: u64 = t.pick(n)
+    let r_trunc: Result<DexView, DexError> = try { DexView.open(base.view_of()[0u64..cut])? }
+    assert r_trunc.is_err()
+
+    // Single/multi-byte mutation with fast options (bypasses checksum to stress deep parsers!)
+    let mut_buf: Vec<u8> = base.slice(0u64, n)
+    let flips: u64 = 1u64 + t.pick(4u64)
+    let f: u64 = 0u64
+    while f < flips {
+        let pos: u64 = t.pick(n)
+        mut_buf[pos] = mut_buf[pos] ^ (1u8 << t.pick(8u64).to_u8())
+        f += 1u64
+    }
+    let slice: [u8] = mut_buf.view_of()
+    let r_fast: Result<DexView, DexError> = try { DexView.open_with_options(slice, ParseOptions.fast())? }
+    if r_fast is .Ok(dex) {
+        let _ = try {
+            let mit: MapListIter = dex.map_list()?
+            let lim: u64 = 0u64
+            while lim < 32u64 {
+                if mit.next()?.is_none() { break }
+                lim += 1u64
+            }
+        }
+        let cit: ClassDefIter = dex.class_defs()
+        let clim: u64 = 0u64
+        while clim < 8u64 {
+            let .Some(cls) = cit.next() else { break }
+            let _ = try { dex.type_descriptor(cls.class_idx)? }
+            let _ = try { dex.class_data(cls)? }
+            let _ = try { dex.static_values(cls.static_values_off)? }
+            let _ = try { dex.annotations_directory(cls.annotations_off)? }
+            clim += 1u64
+        }
+    }
+}

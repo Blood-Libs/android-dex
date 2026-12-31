@@ -1,0 +1,561 @@
+/// DEX `encoded_value`, `encoded_array`, `encoded_annotation`, and
+/// `annotations_directory_item` parsers with strict `MAX_DEPTH = 32` recursion guard.
+namespace android_dex
+
+// ---------------------------------------------------------------------------
+// 1. DEX Value Type Codes (`0x00..=0x1F`)
+// ---------------------------------------------------------------------------
+
+pub const VALUE_BYTE: u8 = 0x00u8
+pub const VALUE_SHORT: u8 = 0x02u8
+pub const VALUE_CHAR: u8 = 0x03u8
+pub const VALUE_INT: u8 = 0x04u8
+pub const VALUE_LONG: u8 = 0x06u8
+pub const VALUE_FLOAT: u8 = 0x10u8
+pub const VALUE_DOUBLE: u8 = 0x11u8
+pub const VALUE_METHOD_TYPE: u8 = 0x15u8
+pub const VALUE_METHOD_HANDLE: u8 = 0x16u8
+pub const VALUE_STRING: u8 = 0x17u8
+pub const VALUE_TYPE: u8 = 0x18u8
+pub const VALUE_FIELD: u8 = 0x19u8
+pub const VALUE_METHOD: u8 = 0x1Au8
+pub const VALUE_ENUM: u8 = 0x1Bu8
+pub const VALUE_ARRAY: u8 = 0x1Cu8
+pub const VALUE_ANNOTATION: u8 = 0x1Du8
+pub const VALUE_NULL: u8 = 0x1Eu8
+pub const VALUE_BOOLEAN: u8 = 0x1Fu8
+
+/// Visibility level of a DEX `annotation_item`.
+@derive(Copy, Eq, Show)
+pub enum AnnotationVisibility {
+    Build,
+    Runtime,
+    System,
+}
+
+pub fn AnnotationVisibility.from_u8(v: u8) -> AnnotationVisibility fails { DexError } {
+    match v {
+        0x00u8 => .Build,
+        0x01u8 => .Runtime,
+        0x02u8 => .System,
+        _ => fail .InvalidVisibility { value: v },
+    }
+}
+
+pub fn AnnotationVisibility.to_u8(v: AnnotationVisibility) -> u8 {
+    match v {
+        .Build => 0x00u8,
+        .Runtime => 0x01u8,
+        .System => 0x02u8,
+    }
+}
+
+/// Decoded DEX `annotation_element` (`name_idx` + `EncodedValue`).
+@derive(Eq, Show)
+pub struct AnnotationElement {
+    pub name_idx: u32
+    pub value: EncodedValue
+}
+
+/// Decoded DEX `encoded_annotation` (`type_idx` + key/value elements).
+@derive(Eq, Show)
+pub struct EncodedAnnotation {
+    pub type_idx: u32
+    pub elements: Vec<AnnotationElement>
+}
+
+/// Decoded DEX `annotation_item` (`visibility` + `annotation`).
+@derive(Eq, Show)
+pub struct AnnotationItem {
+    pub visibility: AnnotationVisibility
+    pub annotation: EncodedAnnotation
+}
+
+/// Decoded DEX `encoded_value` covering all 18 DEX value formats (`0x00..=0x1F`).
+///
+/// Floating-point values store exact IEEE-754 bit patterns (`f32_bits` / `f64_bits`)
+/// so `@derive(Eq)` is total and NaN-safe, with `.as_f32()` / `.as_f64()` accessors.
+@derive(Eq, Show)
+pub enum EncodedValue {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    MethodType(u32),
+    MethodHandle(u32),
+    String(u32),
+    Type(u32),
+    Field(u32),
+    Method(u32),
+    Enum(u32),
+    Array(Vec<EncodedValue>),
+    Annotation(EncodedAnnotation),
+    Null,
+    Boolean(bool),
+}
+
+priv fn read_signed_le(data: [u8], offset: u64, count: u64) -> (i64, u64) fails { DexError } {
+    if offset > data.len() || count > data.len() - offset {
+        fail .Truncated { offset, needed: count, available: if offset <= data.len() { data.len() - offset } else { 0u64 } }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        acc = acc | (data[offset + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    // Sign-extend from the MSB of the last byte read.
+    let last: u8 = data[offset + count - 1u64]
+    if count < 8u64 && (last & 0x80u8) != 0u8 {
+        let mask: u64 = 0xFFFF_FFFF_FFFF_FFFFu64 << (count * 8u64)
+        acc = acc | mask
+    }
+    (acc.to_i64(), offset + count)
+}
+
+priv fn read_unsigned_le(data: [u8], offset: u64, count: u64) -> (u64, u64) fails { DexError } {
+    if offset > data.len() || count > data.len() - offset {
+        fail .Truncated { offset, needed: count, available: if offset <= data.len() { data.len() - offset } else { 0u64 } }
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        acc = acc | (data[offset + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    (acc, offset + count)
+}
+
+/// Read an IEEE-754 right-zero-extended DEX float/double of `width` total bytes (`4` or `8`).
+///
+/// Per the DEX spec, omitted low-order bytes are zero; the `count` stored bytes occupy
+/// the high-order positions `[width - count .. width]` in little-endian layout.
+priv fn read_right_zero_ext(data: [u8], offset: u64, count: u64, width: u64) -> (u64, u64) fails { DexError } {
+    if offset > data.len() || count > data.len() - offset {
+        fail .Truncated { offset, needed: count, available: if offset <= data.len() { data.len() - offset } else { 0u64 } }
+    }
+    let acc: u64 = 0u64
+    let shift_base: u64 = (width - count) * 8u64
+    let i: u64 = 0u64
+    while i < count {
+        acc = acc | (data[offset + i].to_u64() << (shift_base + i * 8u64))
+        i += 1u64
+    }
+    (acc, offset + count)
+}
+
+/// Parse one `encoded_annotation` at `offset` with recursion depth guard `MAX_DEPTH`.
+pub fn parse_encoded_annotation_at(
+    data: [u8],
+    offset: u64,
+    depth: u32,
+) -> (EncodedAnnotation, u64) fails { DexError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let tid: LebU32 = read_uleb128(data, offset)?
+    let sz: LebU32 = read_uleb128(data, tid.next)?
+    let elements: Vec<AnnotationElement> = Vec.with_capacity(sz.value.to_u64())
+    let pos: u64 = sz.next
+    let i: u32 = 0u32
+    while i < sz.value {
+        let nm: LebU32 = read_uleb128(data, pos)?
+        let (val, next_pos): (EncodedValue, u64) = parse_encoded_value_at(data, nm.next, depth + 1u32)?
+        elements.push(AnnotationElement { name_idx: nm.value, value: move val })
+        pos = next_pos
+        i += 1u32
+    }
+    (EncodedAnnotation { type_idx: tid.value, elements: move elements }, pos)
+}
+
+/// Parse one `encoded_array` at `offset` with recursion depth guard `MAX_DEPTH`.
+pub fn parse_encoded_array_at(
+    data: [u8],
+    offset: u64,
+    depth: u32,
+) -> (Vec<EncodedValue>, u64) fails { DexError } {
+    if depth >= MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    let sz: LebU32 = read_uleb128(data, offset)?
+    let vals: Vec<EncodedValue> = Vec.with_capacity(sz.value.to_u64())
+    let pos: u64 = sz.next
+    let i: u32 = 0u32
+    while i < sz.value {
+        let (v, next_pos): (EncodedValue, u64) = parse_encoded_value_at(data, pos, depth + 1u32)?
+        vals.push(move v)
+        pos = next_pos
+        i += 1u32
+    }
+    (move vals, pos)
+}
+
+/// Parse one `encoded_value` at `offset` with recursion depth guard `MAX_DEPTH`.
+pub fn parse_encoded_value_at(
+    data: [u8],
+    offset: u64,
+    depth: u32,
+) -> (EncodedValue, u64) fails { DexError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    if offset >= data.len() {
+        fail .Truncated { offset, needed: 1u64, available: 0u64 }
+    }
+    let hdr: u8 = data[offset]
+    let arg: u8 = hdr >> 5u8
+    let tag: u8 = hdr & 0x1Fu8
+    let body: u64 = offset + 1u64
+    let count: u64 = arg.to_u64() + 1u64
+
+    match tag {
+        0x00u8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (i64, u64) = read_signed_le(data, body, 1u64)?
+            (.Byte(v.to_i8()), np)
+        },
+        0x02u8 => {
+            if arg >= 2u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (i64, u64) = read_signed_le(data, body, count)?
+            (.Short(v.to_i16()), np)
+        },
+        0x03u8 => {
+            if arg >= 2u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.Char(v.to_u16()), np)
+        },
+        0x04u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (i64, u64) = read_signed_le(data, body, count)?
+            (.Int(v.to_i32()), np)
+        },
+        0x06u8 => {
+            let (v, np): (i64, u64) = read_signed_le(data, body, count)?
+            (.Long(v), np)
+        },
+        0x10u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (bits, np): (u64, u64) = read_right_zero_ext(data, body, count, 4u64)?
+            (.Float(bits.to_u32()), np)
+        },
+        0x11u8 => {
+            let (bits, np): (u64, u64) = read_right_zero_ext(data, body, count, 8u64)?
+            (.Double(bits), np)
+        },
+        0x15u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.MethodType(v.to_u32()), np)
+        },
+        0x16u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.MethodHandle(v.to_u32()), np)
+        },
+        0x17u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.String(v.to_u32()), np)
+        },
+        0x18u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.Type(v.to_u32()), np)
+        },
+        0x19u8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.Field(v.to_u32()), np)
+        },
+        0x1Au8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.Method(v.to_u32()), np)
+        },
+        0x1Bu8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (v, np): (u64, u64) = read_unsigned_le(data, body, count)?
+            (.Enum(v.to_u32()), np)
+        },
+        0x1Cu8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (arr, np): (Vec<EncodedValue>, u64) = parse_encoded_array_at(data, body, depth + 1u32)?
+            (.Array(move arr), np)
+        },
+        0x1Du8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            let (ann, np): (EncodedAnnotation, u64) = parse_encoded_annotation_at(data, body, depth + 1u32)?
+            (.Annotation(move ann), np)
+        },
+        0x1Eu8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            (.Null, body)
+        },
+        0x1Fu8 => {
+            if arg > 1u8 { fail .InvalidEncodedValue { tag, arg } }
+            (.Boolean(arg == 1u8), body)
+        },
+        _ => fail .InvalidEncodedValue { tag, arg },
+    }
+}
+
+/// Parse an `encoded_array_item` (such as `class_def.static_values_off`) from `dex`.
+pub fn DexView.static_values(dex: DexView, static_values_off: u32) -> Vec<EncodedValue> fails { DexError } {
+    if static_values_off == 0u32 {
+        return []
+    }
+    dex.check_data_offset(static_values_off)?
+    let (vals, _): (Vec<EncodedValue>, u64) = parse_encoded_array_at(dex.bytes(), static_values_off.to_u64(), 0u32)?
+    vals
+}
+
+/// Parse an `annotation_item` at `annotation_off` inside `dex`.
+pub fn DexView.annotation_item(dex: DexView, annotation_off: u32) -> AnnotationItem fails { DexError } {
+    dex.check_data_offset(annotation_off)?
+    let data: [u8] = dex.bytes()
+    let off: u64 = annotation_off.to_u64()
+    if off >= data.len() {
+        fail .Truncated { offset: off, needed: 1u64, available: 0u64 }
+    }
+    let visibility: AnnotationVisibility = AnnotationVisibility.from_u8(data[off])?
+    let (annotation, _): (EncodedAnnotation, u64) = parse_encoded_annotation_at(data, off + 1u64, 0u32)?
+    AnnotationItem { visibility, annotation: move annotation }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Zero-Allocation `annotations_directory_item` & Annotation Set Iterators
+// ---------------------------------------------------------------------------
+
+/// Entry pairing a field/method/parameter index with its annotation offset.
+@derive(Copy, Eq, Show)
+pub struct AnnotatedMember {
+    pub member_idx: u32
+    pub annotations_off: u32
+}
+
+/// Zero-allocation iterator over `field_annotation`, `method_annotation`, or `parameter_annotation` entries.
+@derive(Copy)
+pub struct AnnotatedMemberIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn AnnotatedMemberIter.remaining(it: AnnotatedMemberIter) -> u32 {
+    it.remaining
+}
+
+@inline(always)
+pub fn AnnotatedMemberIter.next(mut it: AnnotatedMemberIter) -> Option<AnnotatedMember> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let member_idx: u32 = load_u32_endian(it.data, it.pos, it.endian)
+    let annotations_off: u32 = load_u32_endian(it.data, it.pos + 4u64, it.endian)
+    it.pos += 8u64
+    it.remaining -= 1u32
+    .Some(AnnotatedMember { member_idx, annotations_off })
+}
+
+/// Zero-allocation iterator over `u32` offsets inside an `annotation_set_item` or `annotation_set_ref_list`.
+@derive(Copy)
+pub struct OffsetListIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn OffsetListIter.empty(endian: Endian) -> OffsetListIter {
+    OffsetListIter { data: [], endian, pos: 0u64, remaining: 0u32 }
+}
+
+@inline(always)
+pub fn OffsetListIter.remaining(it: OffsetListIter) -> u32 {
+    it.remaining
+}
+
+@inline(always)
+pub fn OffsetListIter.next(mut it: OffsetListIter) -> Option<u32> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let off: u32 = load_u32_endian(it.data, it.pos, it.endian)
+    it.pos += 4u64
+    it.remaining -= 1u32
+    .Some(off)
+}
+
+/// Zero-allocation view over a DEX `annotations_directory_item`.
+@derive(Copy)
+pub struct AnnotationsDirectoryView {
+    priv data: [u8]
+    priv endian: Endian
+    pub class_annotations_off: u32
+    pub fields_size: u32
+    pub methods_size: u32
+    pub parameters_size: u32
+    priv fields_off: u64
+    priv methods_off: u64
+    priv parameters_off: u64
+}
+
+/// Parse an `annotations_directory_item` at `annotations_off` (zero heap allocations).
+pub fn AnnotationsDirectoryView.parse(
+    dex: DexView,
+    annotations_off: u32,
+) -> AnnotationsDirectoryView fails { DexError } {
+    dex.check_data_offset(annotations_off)?
+    let data: [u8] = dex.bytes()
+    let e: Endian = dex.endian()
+    let off: u64 = annotations_off.to_u64()
+    if off > data.len() || data.len() - off < 16u64 {
+        fail .Truncated { offset: off, needed: 16u64, available: if off <= data.len() { data.len() - off } else { 0u64 } }
+    }
+    let class_annotations_off: u32 = load_u32_endian(data, off, e)
+    let fields_size: u32 = load_u32_endian(data, off + 4u64, e)
+    let methods_size: u32 = load_u32_endian(data, off + 8u64, e)
+    let parameters_size: u32 = load_u32_endian(data, off + 12u64, e)
+
+    let total_entries: u64 = fields_size.to_u64() + methods_size.to_u64() + parameters_size.to_u64()
+    let needed: u64 = total_entries * 8u64
+    let fields_off: u64 = off + 16u64
+    if needed > data.len() - fields_off {
+        fail .InvalidSectionBounds { section: .Annotations, offset: annotations_off, size: total_entries.to_u32() }
+    }
+    let methods_off: u64 = fields_off + fields_size.to_u64() * 8u64
+    let parameters_off: u64 = methods_off + methods_size.to_u64() * 8u64
+
+    AnnotationsDirectoryView {
+        data,
+        endian: e,
+        class_annotations_off,
+        fields_size,
+        methods_size,
+        parameters_size,
+        fields_off,
+        methods_off,
+        parameters_off,
+    }
+}
+
+/// Convenience method on `DexView`: parse `cls.annotations_off`, returning `.None` when `0`.
+pub fn DexView.annotations_directory(
+    dex: DexView,
+    annotations_off: u32,
+) -> Option<AnnotationsDirectoryView> fails { DexError } {
+    if annotations_off == 0u32 {
+        return .None
+    }
+    .Some(AnnotationsDirectoryView.parse(dex, annotations_off)?)
+}
+
+@inline(always)
+pub fn AnnotationsDirectoryView.field_annotations(v: AnnotationsDirectoryView) -> AnnotatedMemberIter {
+    AnnotatedMemberIter { data: v.data, endian: v.endian, pos: v.fields_off, remaining: v.fields_size }
+}
+
+@inline(always)
+pub fn AnnotationsDirectoryView.method_annotations(v: AnnotationsDirectoryView) -> AnnotatedMemberIter {
+    AnnotatedMemberIter { data: v.data, endian: v.endian, pos: v.methods_off, remaining: v.methods_size }
+}
+
+@inline(always)
+pub fn AnnotationsDirectoryView.parameter_annotations(v: AnnotationsDirectoryView) -> AnnotatedMemberIter {
+    AnnotatedMemberIter { data: v.data, endian: v.endian, pos: v.parameters_off, remaining: v.parameters_size }
+}
+
+/// Zero-alloc iterator over `annotation_item` offsets inside an `annotation_set_item` (or `annotation_set_ref_list`).
+pub fn DexView.annotation_set_offsets(dex: DexView, set_off: u32) -> OffsetListIter fails { DexError } {
+    if set_off == 0u32 {
+        return OffsetListIter.empty(dex.endian())
+    }
+    dex.check_data_offset(set_off)?
+    let data: [u8] = dex.bytes()
+    let e: Endian = dex.endian()
+    let off: u64 = set_off.to_u64()
+    let count: u32 = read_u32_at(data, off, e)?
+    let items_off: u64 = off + 4u64
+    let needed: u64 = count.to_u64() * 4u64
+    if items_off > data.len() || needed > data.len() - items_off {
+        fail .InvalidSectionBounds { section: .Annotations, offset: set_off, size: count }
+    }
+    OffsetListIter { data, endian: e, pos: items_off, remaining: count }
+}
+
+/// Skip over one `encoded_value` at `offset` with zero heap allocations, returning the next offset.
+pub fn skip_encoded_value(data: [u8], offset: u64, depth: u32) -> u64 fails { DexError } {
+    if depth > MAX_DEPTH {
+        fail .MaxDepthExceeded { depth }
+    }
+    if offset >= data.len() {
+        fail .Truncated { offset, needed: 1u64, available: 0u64 }
+    }
+    let hdr: u8 = data[offset]
+    let arg: u8 = hdr >> 5u8
+    let tag: u8 = hdr & 0x1Fu8
+    let body: u64 = offset + 1u64
+    let count: u64 = arg.to_u64() + 1u64
+    match tag {
+        0x00u8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            if body + 1u64 > data.len() { fail .Truncated { offset: body, needed: 1u64, available: data.len() - body } }
+            body + 1u64
+        },
+        0x02u8 | 0x03u8 => {
+            if arg >= 2u8 { fail .InvalidEncodedValue { tag, arg } }
+            if count > data.len() - body { fail .Truncated { offset: body, needed: count, available: data.len() - body } }
+            body + count
+        },
+        0x04u8 | 0x10u8 | 0x15u8 | 0x16u8 | 0x17u8 | 0x18u8 | 0x19u8 | 0x1Au8 | 0x1Bu8 => {
+            if arg >= 4u8 { fail .InvalidEncodedValue { tag, arg } }
+            if count > data.len() - body { fail .Truncated { offset: body, needed: count, available: data.len() - body } }
+            body + count
+        },
+        0x06u8 | 0x11u8 => {
+            if count > data.len() - body { fail .Truncated { offset: body, needed: count, available: data.len() - body } }
+            body + count
+        },
+        0x1Cu8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            if depth >= MAX_DEPTH { fail .MaxDepthExceeded { depth } }
+            let sz: LebU32 = read_uleb128(data, body)?
+            let p: u64 = sz.next
+            let i: u32 = 0u32
+            while i < sz.value {
+                p = skip_encoded_value(data, p, depth + 1u32)?
+                i += 1u32
+            }
+            p
+        },
+        0x1Du8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            if depth >= MAX_DEPTH { fail .MaxDepthExceeded { depth } }
+            let tid: LebU32 = read_uleb128(data, body)?
+            let sz: LebU32 = read_uleb128(data, tid.next)?
+            let p: u64 = sz.next
+            let i: u32 = 0u32
+            while i < sz.value {
+                let nm: LebU32 = read_uleb128(data, p)?
+                p = skip_encoded_value(data, nm.next, depth + 1u32)?
+                i += 1u32
+            }
+            p
+        },
+        0x1Eu8 => {
+            if arg != 0u8 { fail .InvalidEncodedValue { tag, arg } }
+            body
+        },
+        0x1Fu8 => {
+            if arg > 1u8 { fail .InvalidEncodedValue { tag, arg } }
+            body
+        },
+        _ => fail .InvalidEncodedValue { tag, arg },
+    }
+}

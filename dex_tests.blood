@@ -1,0 +1,1080 @@
+/// Comprehensive unit & integration test suite for `android_dex` (v0.1.0):
+/// - Adler-32 & FIPS 180-4 SHA-1 digests
+/// - Strict 32-bit ULEB128 / SLEB128 / ULEB128p1 codecs + overflow rejection
+/// - DEX MUTF-8 (ASCII fast-path, BMP, 0xC0 0x80 NUL, 6-byte CESU-8 surrogates, UTF-16 sorting)
+/// - 112-byte DEX header (v035..=v041, Little-Endian & Big-Endian, checksum/SHA-1 tampering)
+/// - All 6 core ID tables, `map_list`, `type_list`, binary search, `class_data_item` delta decoding
+/// - `code_item`, odd-insn alignment padding, `try/catch` + catch-all, ALL Dalvik instruction formats
+///   (`10x`..`51l` + `packed-switch`, `sparse-switch`, `fill-array-data`), `debug_info_item`
+/// - All 18 `encoded_value` formats (incl. right-zero-extended IEEE floats/doubles), `MAX_DEPTH = 32`,
+///   `annotations_directory_item`, and `DexWriter` canonical round-trips.
+namespace android_dex
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_rich_dex(ver: DexVersion, endian: Endian) -> Vec<u8> fails { DexError } {
+    let w: DexWriter = DexWriter.with_config(ver, endian)
+
+    // Interface `Lcom/example/Greeter;`
+    let iface_methods: Vec<MethodDefSpec> = [
+        MethodDefSpec {
+            name: "greet",
+            return_type: "Ljava/lang/String;",
+            param_types: ["I", "[Ljava/lang/String;"],
+            access_flags: ACC_PUBLIC | ACC_ABSTRACT,
+            code: .None,
+        },
+    ]
+    w.add_class(ClassDefSpec {
+        descriptor: "Lcom/example/Greeter;",
+        access_flags: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        superclass: .Some("Ljava/lang/Object;"),
+        interfaces: [],
+        source_file: .Some("Greeter.java"),
+        static_fields: [],
+        instance_fields: [],
+        direct_methods: [],
+        virtual_methods: move iface_methods,
+        static_values: [],
+        class_annotations: [],
+    })
+
+    // Concrete class `Lcom/example/Hello;` with static/instance fields, direct/virtual methods,
+    // odd-length code_item with try/catch + catch-all, static values, and class annotation.
+    let init_insns: Vec<u16> = [
+        0x1070u16, 0x0000u16, 0x0000u16, // invoke-direct {v0}, method@0 (3 units)
+        0x000Eu16,                       // return-void (1 unit -> total 4)
+    ]
+    // Odd insns_size = 7 units to verify 2-byte alignment padding before `tries`!
+    let greet_insns: Vec<u16> = [
+        0x2012u16,                       // pc=0: const/4 v0, 2 (1 unit)
+        0x0113u16, 0x002Au16,            // pc=1: const/16 v1, 42 (2 units)
+        0x0290u16, 0x0100u16,            // pc=3: add-int v2, v0, v1 (2 units)
+        0x020Fu16,                       // pc=5: return v2 (1 unit)
+        0x000Du16,                       // pc=6: move-exception v0 (1 unit, catch handler!)
+    ]
+    let tries: Vec<TrySpec> = [
+        TrySpec { start_addr: 0u32, insn_count: 5u16, handler_index: 0u32 },
+    ]
+    let handlers: Vec<CatchHandlerSpec> = [
+        CatchHandlerSpec {
+            typed_descriptors: ["Ljava/lang/IllegalArgumentException;"],
+            typed_addrs: [6u32],
+            catch_all_addr: .Some(6u32),
+        },
+    ]
+
+    let sf: Vec<FieldDefSpec> = [
+        FieldDefSpec { name: "ANSWER", type_descriptor: "I", access_flags: ACC_PUBLIC | ACC_STATIC | ACC_FINAL },
+        FieldDefSpec { name: "TAG", type_descriptor: "Ljava/lang/String;", access_flags: ACC_PRIVATE | ACC_STATIC | ACC_FINAL },
+    ]
+    let inf: Vec<FieldDefSpec> = [
+        FieldDefSpec { name: "count", type_descriptor: "J", access_flags: ACC_PRIVATE },
+        FieldDefSpec { name: "ratio", type_descriptor: "D", access_flags: ACC_PROTECTED },
+    ]
+    let dm: Vec<MethodDefSpec> = [
+        MethodDefSpec {
+            name: "<init>",
+            return_type: "V",
+            param_types: [],
+            access_flags: ACC_PUBLIC | ACC_CONSTRUCTOR,
+            code: .Some(CodeSpec {
+                registers_size: 1u16, ins_size: 1u16, outs_size: 1u16,
+                insns: move init_insns, tries: [], handlers: [],
+            }),
+        },
+        MethodDefSpec {
+            name: "nativeHook",
+            return_type: "Z",
+            param_types: ["B", "S", "C", "F"],
+            access_flags: ACC_PRIVATE | ACC_STATIC | ACC_NATIVE,
+            code: .None,
+        },
+    ]
+    let vm: Vec<MethodDefSpec> = [
+        MethodDefSpec {
+            name: "greet",
+            return_type: "Ljava/lang/String;",
+            param_types: ["I", "[Ljava/lang/String;"],
+            access_flags: ACC_PUBLIC,
+            code: .Some(CodeSpec {
+                registers_size: 5u16, ins_size: 3u16, outs_size: 1u16,
+                insns: move greet_insns, tries: move tries, handlers: move handlers,
+            }),
+        },
+    ]
+    let sv: Vec<AnnotationValSpec> = [
+        .Int(42i32),
+        .String("Hello\u{0000}World😀"),
+    ]
+    let anns: Vec<AnnotationSpec> = [
+        AnnotationSpec {
+            visibility: .Runtime,
+            type_descriptor: "Lcom/example/Tag;",
+            elements: [
+                AnnotationElemSpec { name: "id", value: .Int(7i32) },
+                AnnotationElemSpec { name: "label", value: .String("café") },
+                AnnotationElemSpec { name: "active", value: .Boolean(true) },
+            ],
+        },
+    ]
+    w.add_class(ClassDefSpec {
+        descriptor: "Lcom/example/Hello;",
+        access_flags: ACC_PUBLIC | ACC_FINAL,
+        superclass: .Some("Ljava/lang/Object;"),
+        interfaces: ["Lcom/example/Greeter;"],
+        source_file: .Some("Hello.java"),
+        static_fields: move sf,
+        instance_fields: move inf,
+        direct_methods: move dm,
+        virtual_methods: move vm,
+        static_values: move sv,
+        class_annotations: move anns,
+    })
+
+    w.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Adler-32 & SHA-1 Integrity Tests
+// ---------------------------------------------------------------------------
+
+test "adler32_rfc1950_and_multichunk" {
+    assert adler32([]) == 0x0000_0001u32
+    assert adler32("Wikipedia") == 0x11E6_0398u32
+    assert adler32("a") == 0x0062_0062u32
+
+    // Cross NMAX = 5552 chunk boundary (12,000 bytes) and compare against byte-by-byte update.
+    let buf: Vec<u8> = Vec.with_capacity(12000u64)
+    let i: u64 = 0u64
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    while i < 12000u64 {
+        let b: u8 = ((i * 37u64 + 13u64) & 0xFFu64).to_u8()
+        buf.push(b)
+        s1 = (s1 + b.to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        i += 1u64
+    }
+    assert adler32(buf.view_of()) == ((s2 << 16u32) | s1)
+}
+
+test "sha1_fips180_4_vectors" {
+    // SHA-1("") = da39a3ee5e6b4b0d3255bfef95601890afd80709
+    let h_empty: [u8; 20] = sha1([])
+    let exp_empty: [u8; 20] = [
+        0xDAu8, 0x39u8, 0xA3u8, 0xEEu8, 0x5Eu8, 0x6Bu8, 0x4Bu8, 0x0Du8, 0x32u8, 0x55u8,
+        0xBFu8, 0xEFu8, 0x95u8, 0x60u8, 0x18u8, 0x90u8, 0xAFu8, 0xD8u8, 0x07u8, 0x09u8,
+    ]
+    assert eq_bytes(h_empty[0u64..20u64], exp_empty[0u64..20u64])
+
+    // SHA-1("abc") = a9993e364706816aba3e25717850c26c9cd0d89d
+    let h_abc: [u8; 20] = sha1("abc")
+    let exp_abc: [u8; 20] = [
+        0xA9u8, 0x99u8, 0x3Eu8, 0x36u8, 0x47u8, 0x06u8, 0x81u8, 0x6Au8, 0xBAu8, 0x3Eu8,
+        0x25u8, 0x71u8, 0x78u8, 0x50u8, 0xC2u8, 0x6Cu8, 0x9Cu8, 0xD0u8, 0xD8u8, 0x9Du8,
+    ]
+    assert eq_bytes(h_abc[0u64..20u64], exp_abc[0u64..20u64])
+
+    // 56-byte input (triggers double-block SHA-1 padding!):
+    // SHA-1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    // = 84983e441c3bd26ebaae4aa1f95129e5e54670f1
+    let h_56: [u8; 20] = sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    let exp_56: [u8; 20] = [
+        0x84u8, 0x98u8, 0x3Eu8, 0x44u8, 0x1Cu8, 0x3Bu8, 0xD2u8, 0x6Eu8, 0xBAu8, 0xAEu8,
+        0x4Au8, 0xA1u8, 0xF9u8, 0x51u8, 0x29u8, 0xE5u8, 0xE5u8, 0x46u8, 0x70u8, 0xF1u8,
+    ]
+    assert eq_bytes(h_56[0u64..20u64], exp_56[0u64..20u64])
+}
+
+// ---------------------------------------------------------------------------
+// 2. LEB128 Tests (ULEB128, SLEB128, ULEB128p1 + Strict Rejection)
+// ---------------------------------------------------------------------------
+
+test "leb128_dex_spec_vectors" {
+    // Official DEX spec examples:
+    // ULEB128: 0 -> [0x00], 1 -> [0x01], 127 -> [0x7F], 16256 -> [0x80, 0x7F]
+    let r0: LebU32 = read_uleb128([0x00u8], 0u64)?
+    assert r0.value == 0u32 && r0.next == 1u64
+    let r1: LebU32 = read_uleb128([0x7Fu8], 0u64)?
+    assert r1.value == 127u32 && r1.next == 1u64
+    let r2: LebU32 = read_uleb128([0x80u8, 0x7Fu8], 0u64)?
+    assert r2.value == 16256u32 && r2.next == 2u64
+    let rmax: LebU32 = read_uleb128([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8], 0u64)?
+    assert rmax.value == 0xFFFF_FFFFu32 && rmax.next == 5u64
+
+    // SLEB128: 0 -> [0x00], 1 -> [0x01], -1 -> [0x7F], 128 -> [0x80, 0x01], -128 -> [0x80, 0x7F], -129 -> [0xFF, 0x7E]
+    assert read_sleb128([0x00u8], 0u64)?.value == 0i32
+    assert read_sleb128([0x01u8], 0u64)?.value == 1i32
+    assert read_sleb128([0x7Fu8], 0u64)?.value == -1i32
+    assert read_sleb128([0x80u8, 0x01u8], 0u64)?.value == 128i32
+    assert read_sleb128([0x80u8, 0x7Fu8], 0u64)?.value == -128i32
+    assert read_sleb128([0xFFu8, 0x7Eu8], 0u64)?.value == -129i32
+
+    // i32::MIN and i32::MAX round-trip
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_sleb128(mut b, -2147483648i32)
+    write_sleb128(mut b, 2147483647i32)
+    write_uleb128p1(mut b, .None)?
+    write_uleb128p1(mut b, .Some(0u32))?
+    write_uleb128p1(mut b, .Some(127u32))?
+    let raw: [u8] = b.view_of()
+    let smin: LebI32 = read_sleb128(raw, 0u64)?
+    assert smin.value == -2147483648i32
+    let smax: LebI32 = read_sleb128(raw, smin.next)?
+    assert smax.value == 2147483647i32
+    let p0: LebOptU32 = read_uleb128p1(raw, smax.next)?
+    assert p0.value == .None
+    let p1: LebOptU32 = read_uleb128p1(raw, p0.next)?
+    assert p1.value == .Some(0u32)
+    let p2: LebOptU32 = read_uleb128p1(raw, p1.next)?
+    assert p2.value == .Some(127u32) && p2.next == raw.len()
+}
+
+test "leb128_rejects_overflow_and_overlong" {
+    // 5th byte >= 0x10 overflows u32
+    let bad_u1: Result<LebU32, DexError> = try { read_uleb128([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8], 0u64)? }
+    assert bad_u1 is .Err(.Leb128Overflow { .. })
+    // 6-byte LEB128 rejected
+    let bad_u2: Result<LebU32, DexError> = try { read_uleb128([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8], 0u64)? }
+    assert bad_u2 is .Err(.InvalidLeb128 { .. })
+    // SLEB128 invalid 5th byte sign bits (0x08 without 0x70)
+    let bad_s1: Result<LebI32, DexError> = try { read_sleb128([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8], 0u64)? }
+    assert bad_s1 is .Err(.Leb128Overflow { .. })
+    // Truncated
+    let bad_t: Result<LebU32, DexError> = try { read_uleb128([0x80u8], 0u64)? }
+    assert bad_t is .Err(.Truncated { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. MUTF-8 Tests (ASCII fast path, BMP, 0xC0 0x80 NUL, 6B surrogates, UTF-16 order)
+// ---------------------------------------------------------------------------
+
+test "mutf8_ascii_bmp_nul_and_surrogates" {
+    assert classify_mutf8("Ljava/lang/String;") == .DirectAscii
+    assert classify_mutf8("olá世界") == .DirectUtf8
+
+    // Encoded NUL: 0xC0 0x80
+    let nul_enc: [u8; 4] = ['A', 0xC0u8, 0x80u8, 'B']
+    assert classify_mutf8(nul_enc[0u64..4u64]) == .NeedsDecode
+    let nul_str: str = decode_mutf8(nul_enc[0u64..4u64])?
+    let nul_raw: [u8] = nul_str
+    assert nul_raw.len() == 3u64 && nul_raw[0] == 'A' && nul_raw[1] == 0u8 && nul_raw[2] == 'B'
+    let re_nul: Vec<u8> = encode_mutf8(nul_str)
+    assert eq_bytes(re_nul.view_of(), nul_enc[0u64..4u64])
+
+    // 6-byte CESU-8 supplementary surrogate pair: U+1F600 (😀) = D83D DE00 = ED A0 BD ED B8 80
+    let emoji_mutf8: [u8; 6] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+    assert classify_mutf8(emoji_mutf8[0u64..6u64]) == .NeedsDecode
+    let emoji_str: str = decode_mutf8(emoji_mutf8[0u64..6u64])?
+    assert emoji_str == "😀"
+    assert utf16_len_of_utf8(emoji_str) == 2u32
+    let re_emoji: Vec<u8> = encode_mutf8("😀")
+    assert eq_bytes(re_emoji.view_of(), emoji_mutf8[0u64..6u64])
+
+    // Zero-alloc decode_mutf8_into
+    let stack_buf: [u8; 16] = [0u8; 16]
+    let written: u64 = decode_mutf8_into(emoji_mutf8[0u64..6u64], mut stack_buf[0u64..16u64])?
+    assert written == 4u64 && eq_bytes(stack_buf[0u64..4u64], "😀")
+
+    // Invalid sequences rejected
+    assert classify_mutf8([0x00u8]) is .Invalid { .. }
+    assert classify_mutf8([0xC0u8, 0x81u8]) is .Invalid { .. }
+    assert classify_mutf8([0xEDu8, 0xA0u8, 0x80u8]) is .Invalid { .. } // lone high surrogate
+    assert classify_mutf8([0xEDu8, 0xB0u8, 0x80u8]) is .Invalid { .. } // lone low surrogate
+    assert classify_mutf8([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]) is .Invalid { .. } // raw 4-byte UTF-8
+}
+
+test "mutf8_utf16_code_unit_ordering" {
+    // In UTF-16 code-unit order: U+1F600 (high surrogate 0xD83D) sorts BEFORE U+FF00 (0xFF00)!
+    let supp: Vec<u8> = encode_mutf8("😀")
+    let bmp_high: Vec<u8> = encode_mutf8("\u{FF00}")
+    assert compare_mutf8_utf16(supp.view_of(), bmp_high.view_of()) == .Less
+    assert compare_mutf8_utf16(bmp_high.view_of(), supp.view_of()) == .Greater
+    assert compare_mutf8_utf16("abc", "abd") == .Less
+    assert compare_mutf8_utf16("abc", "abc") == .Equal
+}
+
+// ---------------------------------------------------------------------------
+// 4. Header 112B, Versions v035..v041, Little/Big Endian, Tamper Rejection
+// ---------------------------------------------------------------------------
+
+test "header_versions_le_and_be_roundtrip" {
+    let vers: [DexVersion; 7] = [.V035, .V036, .V037, .V038, .V039, .V040, .V041]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let v: DexVersion = vers[i]
+        let raw_le: Vec<u8> = build_rich_dex(v, .Little)?
+        let dex_le: DexView = DexView.open(raw_le.view_of())?
+        let hdr_le: DexHeader = dex_le.header()?
+        assert hdr_le.version == v
+        assert hdr_le.version.number() == 35u32 + i.to_u32()
+        assert hdr_le.endian == .Little
+        assert hdr_le.header_size == 0x70u32
+        assert hdr_le.endian_tag == ENDIAN_CONSTANT
+        assert hdr_le.file_size.to_u64() == raw_le.len()
+        assert verify_adler32(raw_le.view_of(), .Little, hdr_le.file_size)
+        assert verify_sha1(raw_le.view_of(), hdr_le.file_size)
+        i += 1u64
+    }
+
+    // Full Big-Endian (`0x78563412` LE / `0x12345678` BE) round-trip!
+    let raw_be: Vec<u8> = build_rich_dex(.V039, .Big)?
+    assert raw_be[40] == 0x12u8 && raw_be[41] == 0x34u8 && raw_be[42] == 0x56u8 && raw_be[43] == 0x78u8
+    let dex_be: DexView = DexView.open(raw_be.view_of())?
+    let hdr_be: DexHeader = dex_be.header()?
+    assert hdr_be.endian == .Big
+    assert hdr_be.version == .V039
+    assert dex_be.class_def_count() == 2u32
+    let .Some(cls_be) = dex_be.find_class_def("Lcom/example/Hello;")? else { assert false; return }
+    assert cls_be.access_flags.is_public() && cls_be.access_flags.is_final()
+    let .Some(cd_be) = dex_be.class_data(cls_be)? else { assert false; return }
+    assert cd_be.static_fields_size == 2u32
+    assert cd_be.instance_fields_size == 2u32
+    assert cd_be.direct_methods_size == 2u32
+    assert cd_be.virtual_methods_size == 1u32
+}
+
+test "header_rejects_corrupted_checksum_signature_magic_and_size" {
+    let base: Vec<u8> = build_rich_dex(.V035, .Little)?
+
+    // 1. Corrupt Adler-32 byte
+    let bad_csum: Vec<u8> = base.slice(0u64, base.len())
+    bad_csum[8] = bad_csum[8] ^ 0xFFu8
+    let r1: Result<DexView, DexError> = try { DexView.open(bad_csum.view_of())? }
+    assert r1 is .Err(.ChecksumMismatch { .. })
+
+    // 2. Corrupt SHA-1 byte and recompute Adler-32 -> strict rejects SHA-1, standard accepts
+    let bad_sha: Vec<u8> = base.slice(0u64, base.len())
+    bad_sha[15] = bad_sha[15] ^ 0x01u8
+    let new_adler: u32 = adler32(bad_sha.view_of()[12u64..bad_sha.len()])
+    bad_sha[8] = (new_adler & 0xFFu32).to_u8()
+    bad_sha[9] = ((new_adler >> 8u32) & 0xFFu32).to_u8()
+    bad_sha[10] = ((new_adler >> 16u32) & 0xFFu32).to_u8()
+    bad_sha[11] = ((new_adler >> 24u32) & 0xFFu32).to_u8()
+    let r2: Result<DexView, DexError> = try { DexView.open(bad_sha.view_of())? }
+    assert r2 is .Err(.SignatureMismatch)
+    let r2_std: Result<DexView, DexError> = try { DexView.open_standard(bad_sha.view_of())? }
+    assert r2_std.is_ok()
+
+    // 3. Unsupported version "034" and "042"
+    let bad_v34: Vec<u8> = base.slice(0u64, base.len())
+    bad_v34[6] = '4'
+    let r3: Result<DexView, DexError> = try { DexView.open(bad_v34.view_of())? }
+    assert r3 is .Err(.UnsupportedVersion { .. })
+
+    // 4. Invalid magic
+    let bad_m: Vec<u8> = base.slice(0u64, base.len())
+    bad_m[0] = 'X'
+    let r4: Result<DexView, DexError> = try { DexView.open(bad_m.view_of())? }
+    assert r4 is .Err(.InvalidMagic)
+
+    // 5. Invalid endian tag
+    let bad_e: Vec<u8> = base.slice(0u64, base.len())
+    bad_e[40] = 0xAAu8
+    let r5: Result<DexView, DexError> = try { DexView.open(bad_e.view_of())? }
+    assert r5 is .Err(.InvalidEndianTag { .. })
+
+    // 6. Trailing byte rejected under strict_file_size
+    let trailing: Vec<u8> = base.slice(0u64, base.len())
+    trailing.push(0u8)
+    let r6: Result<DexView, DexError> = try { DexView.open(trailing.view_of())? }
+    assert r6 is .Err(.InvalidFileSize { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 5. All 6 ID Tables, map_list, class_data, code_item, try/catch, annotations
+// ---------------------------------------------------------------------------
+
+test "dex_tables_map_list_class_data_and_binary_search" {
+    let raw: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let dex: DexView = DexView.open(raw.view_of())?
+
+    // Verify all 6 tables populated & sorted
+    assert dex.string_count() >= 18u32
+    assert dex.type_count() >= 10u32
+    assert dex.proto_count() >= 3u32
+    assert dex.field_count() == 4u32
+    assert dex.method_count() == 4u32
+    assert dex.class_def_count() == 2u32
+
+    // Verify canonical UTF-16 sorting of string_ids
+    let si: u32 = 1u32
+    while si < dex.string_count() {
+        let prev: StringDataView = dex.string_at(si - 1u32)?
+        let cur: StringDataView = dex.string_at(si)?
+        assert compare_mutf8_utf16(prev.raw_bytes(), cur.raw_bytes()) == .Less
+        si += 1u32
+    }
+
+    // Verify map_list has HeaderItem, StringIdItem, TypeIdItem, ProtoIdItem, FieldIdItem,
+    // MethodIdItem, ClassDefItem, TypeList, CodeItem, StringDataItem, ClassDataItem, MapList
+    let map_it: MapListIter = dex.map_list()?
+    let map_cnt: u32 = 0u32
+    let saw_map_list: bool = false
+    let saw_code: bool = false
+    let saw_ann_dir: bool = false
+    loop {
+        match map_it.next()? {
+            .Some(mi) => {
+                map_cnt += 1u32
+                if mi.item_type == .MapList { saw_map_list = true }
+                if mi.item_type == .CodeItem { saw_code = true }
+                if mi.item_type == .AnnotationsDirectoryItem { saw_ann_dir = true }
+            },
+            .None => break,
+        }
+    }
+    assert map_cnt >= 12u32 && saw_map_list && saw_code && saw_ann_dir
+
+    // Binary search for class + inspect interfaces, source file, fields, methods, code, try/catch
+    let .Some(hello) = dex.find_class_def("Lcom/example/Hello;")? else {
+        assert false
+        return
+    }
+    assert dex.type_descriptor_str(hello.class_idx)? == "Lcom/example/Hello;"
+    assert descriptor_to_java_name("Lcom/example/Hello;")? == "com.example.Hello"
+    assert descriptor_to_java_name("[Ljava/lang/String;")? == "java.lang.String[]"
+    assert descriptor_to_java_name("[[I")? == "int[][]"
+    assert is_primitive_descriptor("J") && !is_primitive_descriptor("Ljava/lang/Object;")
+    assert array_dimensions("[[[D") == 3u32
+
+    let .Some(sf_idx) = hello.source_file() else { assert false; return }
+    assert dex.string_str(sf_idx)? == "Hello.java"
+
+    let ifaces: TypeListIter = dex.interfaces_of(hello)?
+    let .Some(if0) = ifaces.next() else { assert false; return }
+    assert dex.type_descriptor_str(if0.to_u32())? == "Lcom/example/Greeter;"
+    assert ifaces.next() == .None
+
+    // Static values (42 and "Hello\0World😀")
+    let svs: Vec<EncodedValue> = dex.static_values(hello.static_values_off)?
+    assert svs.len() == 2u64
+    assert svs[0] == .Int(42i32)
+    match svs[1] {
+        .String(sid) => {
+            let dec: str = dex.string_str(sid)?
+            assert dec == "Hello\u{0000}World😀"
+        },
+        _ => assert false,
+    }
+
+    // Class annotations
+    let .Some(adir) = dex.annotations_directory(hello.annotations_off)? else { assert false; return }
+    let aset: OffsetListIter = dex.annotation_set_offsets(adir.class_annotations_off)?
+    let .Some(aoff) = aset.next() else { assert false; return }
+    let aitem: AnnotationItem = dex.annotation_item(aoff)?
+    assert aitem.visibility == .Runtime
+    assert dex.type_descriptor_str(aitem.annotation.type_idx)? == "Lcom/example/Tag;"
+    assert aitem.annotation.elements.len() == 3u64
+    assert dex.string_str(aitem.annotation.elements[0].name_idx)? == "id"
+    assert aitem.annotation.elements[0].value == .Int(7i32)
+    assert dex.string_str(aitem.annotation.elements[1].name_idx)? == "label"
+    match aitem.annotation.elements[1].value {
+        .String(sid) => assert dex.string_str(sid)? == "café",
+        _ => assert false,
+    }
+    assert aitem.annotation.elements[2].value == .Boolean(true)
+
+    // ClassDataView + EncodedFieldIter + EncodedMethodIter + CodeItemView + Try/Catch
+    let .Some(cd) = dex.class_data(hello)? else { assert false; return }
+    let vm_it: EncodedMethodIter = cd.virtual_methods()
+    let .Some(gm) = vm_it.next()? else { assert false; return }
+    let mid: MethodIdItem = dex.method_at(gm.method_idx)?
+    assert dex.string_str(mid.name_idx)? == "greet"
+    let proto: ProtoIdItem = dex.proto_at(mid.proto_idx.to_u32())?
+    assert dex.string_str(proto.shorty_idx)? == "LIL"
+    let p_it: TypeListIter = dex.proto_params(proto)?
+    assert p_it.remaining() == 2u32
+    let .Some(p0) = p_it.next() else { assert false; return }
+    let .Some(p1) = p_it.next() else { assert false; return }
+    assert dex.type_descriptor_str(p0.to_u32())? == "I"
+    assert dex.type_descriptor_str(p1.to_u32())? == "[Ljava/lang/String;"
+
+    let .Some(code) = dex.code_item(gm.code_off)? else { assert false; return }
+    assert code.registers_size == 5u16
+    assert code.ins_size == 3u16
+    assert code.outs_size == 1u16
+    assert code.insns_size == 7u32
+    assert code.tries_size == 1u16
+
+    // Tries & catch handlers (typed + catch-all!)
+    let tr_it: TryItemIter = code.tries()
+    let .Some(tr0) = tr_it.next() else { assert false; return }
+    assert tr0.start_addr == 0u32 && tr0.insn_count == 5u16
+    let ch_it: CatchHandlerIter = code.catch_handlers_for(tr0.handler_off)?
+    let .Some(ch0) = ch_it.next()? else { assert false; return }
+    let .Some(exc_tid) = ch0.type_idx else { assert false; return }
+    assert dex.type_descriptor_str(exc_tid)? == "Ljava/lang/IllegalArgumentException;"
+    assert ch0.addr == 6u32
+    let .Some(ch1) = ch_it.next()? else { assert false; return }
+    assert ch1.type_idx == .None && ch1.addr == 6u32
+    assert ch_it.next()? == .None
+
+    // Dalvik bytecode decode on `greet`
+    let ins_it: DalvikInsnIter = code.instructions()
+    let .Some(i0) = ins_it.next()? else { assert false; return }
+    assert i0.name() == "const/4" && i0.r0 == 0u16 && i0.imm == 2i64
+    let .Some(i1) = ins_it.next()? else { assert false; return }
+    assert i1.name() == "const/16" && i1.r0 == 1u16 && i1.imm == 42i64
+    let .Some(i2) = ins_it.next()? else { assert false; return }
+    assert i2.name() == "add-int" && i2.r0 == 2u16 && i2.r1 == 0u16 && i2.r2 == 1u16
+    let .Some(i3) = ins_it.next()? else { assert false; return }
+    assert i3.name() == "return" && i3.r0 == 2u16
+    let .Some(i4) = ins_it.next()? else { assert false; return }
+    assert i4.name() == "move-exception" && i4.r0 == 0u16
+    assert ins_it.next()? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 6. All Dalvik Bytecode Formats (10x..51l + Switch & Array Payloads)
+// ---------------------------------------------------------------------------
+
+test "dalvik_bytecode_all_formats_and_payloads" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 10x: nop (0x0000)
+    b.push_u16_le(0x0000u16)
+    // 12x: move v3, v12 -> op=0x01, A=3, B=12 -> 0xC301
+    b.push_u16_le(0xC301u16)
+    // 11n: const/4 v5, -3 (0xD) -> op=0x12, A=5, B=0xD -> 0xD512
+    b.push_u16_le(0xD512u16)
+    // 11x: return-object v9 -> 0x0911
+    b.push_u16_le(0x0911u16)
+    // 10t: goto -2 (0xFE) -> 0xFE28
+    b.push_u16_le(0xFE28u16)
+    // 20t: goto/16 -10 -> 0x0029, 0xFFF6
+    b.push_u16_le(0x0029u16)
+    b.push_u16_le(0xFFF6u16)
+    // 22x: move/from16 v7, v300 -> 0x0702, 0x012C
+    b.push_u16_le(0x0702u16)
+    b.push_u16_le(300u16)
+    // 21t: if-eqz v2, +4 -> 0x0238, 0x0004
+    b.push_u16_le(0x0238u16)
+    b.push_u16_le(4u16)
+    // 21s: const/16 v4, -100 -> 0x0413, 0xFF9C
+    b.push_u16_le(0x0413u16)
+    b.push_u16_le(0xFF9Cu16)
+    // 21h: const/high16 v1, 0x3F800000 (1.0f) -> 0x0115, 0x3F80
+    b.push_u16_le(0x0115u16)
+    b.push_u16_le(0x3F80u16)
+    // 21c: const-string v0, string@42 -> 0x001A, 42
+    b.push_u16_le(0x001Au16)
+    b.push_u16_le(42u16)
+    // 23x: mul-int v1, v2, v3 -> 0x0192, 0x0302
+    b.push_u16_le(0x0192u16)
+    b.push_u16_le(0x0302u16)
+    // 22b: add-int/lit8 v4, v5, -7 (0xF9) -> 0x04D8, 0xF905
+    b.push_u16_le(0x04D8u16)
+    b.push_u16_le(0xF905u16)
+    // 22t: if-lt v1, v2, +8 -> 0x2134, 8
+    b.push_u16_le(0x2134u16)
+    b.push_u16_le(8u16)
+    // 22s: mul-int/lit16 v2, v3, -5 -> 0x32D2, 0xFFFB
+    b.push_u16_le(0x32D2u16)
+    b.push_u16_le(0xFFFBu16)
+    // 22c: iget v1, v2, field@17 -> 0x2152, 17
+    b.push_u16_le(0x2152u16)
+    b.push_u16_le(17u16)
+    // 30t: goto/32 +100000 -> 0x002A, lo, hi
+    b.push_u16_le(0x002Au16)
+    b.push_u16_le(0x86A0u16)
+    b.push_u16_le(0x0001u16)
+    // 32x: move/16 v500, v600 -> 0x0003, 500, 600
+    b.push_u16_le(0x0003u16)
+    b.push_u16_le(500u16)
+    b.push_u16_le(600u16)
+    // 31i: const v6, 0x12345678 -> 0x0614, 0x5678, 0x1234
+    b.push_u16_le(0x0614u16)
+    b.push_u16_le(0x5678u16)
+    b.push_u16_le(0x1234u16)
+    // 31t: packed-switch v1, +20 -> 0x012B, 20, 0
+    b.push_u16_le(0x012Bu16)
+    b.push_u16_le(20u16)
+    b.push_u16_le(0u16)
+    // 31c: const-string/jumbo v2, string@0x00010002 -> 0x021B, 0x0002, 0x0001
+    b.push_u16_le(0x021Bu16)
+    b.push_u16_le(0x0002u16)
+    b.push_u16_le(0x0001u16)
+    // 35c: invoke-virtual {v1, v2, v3, v4, v5}, method@9 -> op=0x6E, A=5, G=5 -> 0x556E, 9, 0x4321
+    b.push_u16_le(0x556Eu16)
+    b.push_u16_le(9u16)
+    b.push_u16_le(0x4321u16)
+    // 3rc: invoke-static/range {v10..v15} (count=6), method@11 -> 0x0677, 11, 10
+    b.push_u16_le(0x0677u16)
+    b.push_u16_le(11u16)
+    b.push_u16_le(10u16)
+    // 45cc: invoke-polymorphic {v0, v1}, method@3, proto@4 -> 0x20FA, 3, 0x0010, 4
+    b.push_u16_le(0x20FAu16)
+    b.push_u16_le(3u16)
+    b.push_u16_le(0x0010u16)
+    b.push_u16_le(4u16)
+    // 51l: const-wide v0, 0x0102030405060708 -> 0x0018, 0708, 0506, 0304, 0102
+    b.push_u16_le(0x0018u16)
+    b.push_u16_le(0x0708u16)
+    b.push_u16_le(0x0506u16)
+    b.push_u16_le(0x0304u16)
+    b.push_u16_le(0x0102u16)
+    // PackedSwitchPayload: ident=0x0100, size=2, first_key=10, targets=[+4, +8] (8 units)
+    b.push_u16_le(0x0100u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(10u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(8u32)
+    // SparseSwitchPayload: ident=0x0200, size=1, keys=[99], targets=[+12] (6 units)
+    b.push_u16_le(0x0200u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(99u32)
+    b.push_u32_le(12u32)
+    // FillArrayDataPayload: ident=0x0300, width=1, size=3, data=[1,2,3,0] (6 units)
+    b.push_u16_le(0x0300u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(3u32)
+    b.push_u16_le(0x0201u16)
+    b.push_u16_le(0x0003u16)
+
+    let it: DalvikInsnIter = DalvikInsnIter.from_raw(b.view_of(), .Little)
+    let list: Vec<DalvikInsn> = []
+    loop {
+        match it.next()? {
+            .Some(ins) => list.push(ins),
+            .None => break,
+        }
+    }
+    assert list.len() == 28u64
+    assert list[0].format == .F10x && list[0].name() == "nop"
+    assert list[1].format == .F12x && list[1].r0 == 3u16 && list[1].r1 == 12u16
+    assert list[2].format == .F11n && list[2].r0 == 5u16 && list[2].imm == -3i64
+    assert list[3].format == .F11x && list[3].r0 == 9u16
+    assert list[4].format == .F10t && list[4].imm == -2i64
+    assert list[5].format == .F20t && list[5].imm == -10i64
+    assert list[6].format == .F22x && list[6].r0 == 7u16 && list[6].r1 == 300u16
+    assert list[7].format == .F21t && list[7].r0 == 2u16 && list[7].imm == 4i64
+    assert list[8].format == .F21s && list[8].r0 == 4u16 && list[8].imm == -100i64
+    assert list[9].format == .F21h && list[9].imm == 0x3F80_0000i64
+    assert list[10].format == .F21c && list[10].ref_idx == 42u32
+    assert list[11].format == .F23x && list[11].r0 == 1u16 && list[11].r1 == 2u16 && list[11].r2 == 3u16
+    assert list[12].format == .F22b && list[12].r0 == 4u16 && list[12].r1 == 5u16 && list[12].imm == -7i64
+    assert list[13].format == .F22t && list[13].r0 == 1u16 && list[13].r1 == 2u16 && list[13].imm == 8i64
+    assert list[14].format == .F22s && list[14].r0 == 2u16 && list[14].r1 == 3u16 && list[14].imm == -5i64
+    assert list[15].format == .F22c && list[15].ref_idx == 17u32
+    assert list[16].format == .F30t && list[16].imm == 100000i64
+    assert list[17].format == .F32x && list[17].r0 == 500u16 && list[17].r1 == 600u16
+    assert list[18].format == .F31i && list[18].imm == 0x1234_5678i64
+    assert list[19].format == .F31t && list[19].imm == 20i64
+    assert list[20].format == .F31c && list[20].ref_idx == 0x0001_0002u32
+    assert list[21].format == .F35c && list[21].reg_count == 5u8
+        && list[21].r0 == 1u16 && list[21].r1 == 2u16 && list[21].r2 == 3u16
+        && list[21].r3 == 4u16 && list[21].r4 == 5u16 && list[21].ref_idx == 9u32
+    assert list[22].format == .F3rc && list[22].reg_count == 6u8 && list[22].r0 == 10u16 && list[22].ref_idx == 11u32
+    assert list[23].format == .F45cc && list[23].ref_idx == 3u32 && list[23].proto_idx == 4u16
+    assert list[24].format == .F51l && list[24].imm == 0x0102_0304_0506_0708i64
+    assert list[25].format == .PackedSwitchPayload && list[25].imm == 10i64 && list[25].ref_idx == 2u32 && list[25].width == 8u32
+    assert list[26].format == .SparseSwitchPayload && list[26].ref_idx == 1u32 && list[26].width == 6u32
+    assert list[27].format == .FillArrayDataPayload && list[27].ref_idx == 1u32 && list[27].imm == 3i64 && list[27].width == 6u32
+}
+
+// ---------------------------------------------------------------------------
+// 7. EncodedValue (All 18 Types, Right-Zero-Ext Float/Double, MAX_DEPTH = 32)
+// ---------------------------------------------------------------------------
+
+test "encoded_value_all_18_types_and_roundtrip" {
+    let vals: Vec<EncodedValue> = [
+        .Byte(-100i8),
+        .Short(-12048i16),
+        .Char(0x1234u16),
+        .Int(-1234567i32),
+        .Long(-9876543210123i64),
+        .Float(0x3F80_0000u32),             // 1.0f -> right-zero-extended 2 bytes (0x80, 0x3F)!
+        .Double(0x4009_21FB_5444_2D18u64),  // pi
+        .Double(0x4000_0000_0000_0000u64),  // 2.0 -> right-zero-extended 1 byte (0x40)!
+        .MethodType(3u32),
+        .MethodHandle(2u32),
+        .String(15u32),
+        .Type(7u32),
+        .Field(4u32),
+        .Method(9u32),
+        .Enum(5u32),
+        .Array([.Int(1i32), .Boolean(true), .Null]),
+        .Annotation(EncodedAnnotation {
+            type_idx: 2u32,
+            elements: [AnnotationElement { name_idx: 1u32, value: .String(3u32) }],
+        }),
+        .Null,
+        .Boolean(false),
+        .Boolean(true),
+    ]
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_uleb128(mut out, vals.len().to_u32())
+    let i: u64 = 0u64
+    while i < vals.len() {
+        write_encoded_value(mut out, vals[i])
+        i += 1u64
+    }
+
+    let raw: [u8] = out.view_of()
+    let (decoded, end_off): (Vec<EncodedValue>, u64) = parse_encoded_array_at(raw, 0u64, 0u32)?
+    assert end_off == raw.len()
+    assert decoded.len() == vals.len()
+    i = 0u64
+    while i < vals.len() {
+        assert decoded[i] == vals[i]
+        i += 1u64
+    }
+
+    // Verify compact right-zero-extended encoding of 2.0d (just 2 bytes: hdr + 0x40!)
+    let fb: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_encoded_value(mut fb, .Double(0x4000_0000_0000_0000u64))
+    assert fb.len() == 2u64
+    assert fb.view_of()[0] == VALUE_DOUBLE && fb.view_of()[1] == 0x40u8
+    let (fd, _): (EncodedValue, u64) = parse_encoded_value_at(fb.view_of(), 0u64, 0u32)?
+    assert fd == .Double(0x4000_0000_0000_0000u64)
+
+    // Verify zero-alloc skip_encoded_value matches parse_encoded_value_at end offset
+    let pos: u64 = read_uleb128(raw, 0u64)?.next
+    let cnt: u64 = 0u64
+    while cnt < vals.len() {
+        pos = skip_encoded_value(raw, pos, 0u32)?
+        cnt += 1u64
+    }
+    assert pos == raw.len()
+}
+
+test "encoded_value_max_depth_guard" {
+    // 35 nested VALUE_ARRAYs (0x1C, size=1) -> must fail with MaxDepthExceeded (no stack overflow!)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < 35u32 {
+        b.push_byte(VALUE_ARRAY)
+        b.push_byte(1u8)
+        i += 1u32
+    }
+    b.push_byte(VALUE_NULL)
+
+    let r_parse: Result<(EncodedValue, u64), DexError> = try { parse_encoded_value_at(b.view_of(), 0u64, 0u32)? }
+    assert r_parse is .Err(.MaxDepthExceeded { .. })
+    let r_skip: Result<u64, DexError> = try { skip_encoded_value(b.view_of(), 0u64, 0u32)? }
+    assert r_skip is .Err(.MaxDepthExceeded { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 8. Debug Info State Machine Decoder & Determinism Tests
+// ---------------------------------------------------------------------------
+
+test "debug_info_stream_decoder" {
+    let dbg: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_uleb128(mut dbg, 10u32)             // line_start = 10
+    write_uleb128(mut dbg, 2u32)              // 2 params
+    write_uleb128p1(mut dbg, .Some(1u32))?    // param 0 -> string 1
+    write_uleb128p1(mut dbg, .None)?          // param 1 -> NO_INDEX
+    dbg.push_byte(0x01u8); write_uleb128(mut dbg, 4u32)  // AdvancePc(4)
+    dbg.push_byte(0x02u8); write_sleb128(mut dbg, -2i32) // AdvanceLine(-2)
+    dbg.push_byte(0x03u8); write_uleb128(mut dbg, 2u32); write_uleb128p1(mut dbg, .Some(5u32))?; write_uleb128p1(mut dbg, .Some(3u32))?
+    dbg.push_byte(0x05u8); write_uleb128(mut dbg, 2u32)  // EndLocal(2)
+    dbg.push_byte(0x07u8)                     // SetPrologueEnd
+    dbg.push_byte(0x08u8)                     // SetEpilogueBegin
+    dbg.push_byte(0x09u8); write_uleb128p1(mut dbg, .Some(0u32))? // SetFile(0)
+    dbg.push_byte(0x0Au8 + 15u8 + 6u8)        // Special: addr_diff=1, line_diff=-4+6=+2
+    dbg.push_byte(0x00u8)                     // EndSequence
+
+    let v: DebugInfoView = DebugInfoView {
+        data: dbg.view_of(),
+        line_start: 10u32,
+        parameters_size: 2u32,
+        params_off: 2u64,
+        ops_off: 4u64,
+    }
+    let it: DebugOpIter = v.ops()
+    assert it.next()? == .Some(.AdvancePc { addr_diff: 4u32 })
+    assert it.next()? == .Some(.AdvanceLine { line_diff: -2i32 })
+    assert it.next()? == .Some(.StartLocal { register_num: 2u32, name_idx: .Some(5u32), type_idx: .Some(3u32) })
+    assert it.next()? == .Some(.EndLocal { register_num: 2u32 })
+    assert it.next()? == .Some(.SetPrologueEnd)
+    assert it.next()? == .Some(.SetEpilogueBegin)
+    assert it.next()? == .Some(.SetFile { name_idx: .Some(0u32) })
+    assert it.next()? == .Some(.Special { line_diff: 2i32, addr_diff: 1u32 })
+    assert it.next()? == .Some(.EndSequence)
+    assert it.next()? == .None
+}
+
+test "dex_writer_deterministic_output" {
+    let a: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let b: Vec<u8> = build_rich_dex(.V035, .Little)?
+    assert eq_bytes(a.view_of(), b.view_of())
+}
+
+test "access_flags_and_map_item_type_helpers" {
+    let f: AccessFlags = AccessFlags.new(
+        ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_SYNCHRONIZED | ACC_CONSTRUCTOR | ACC_DECLARED_SYNCHRONIZED
+    )
+    assert f.is_public() && !f.is_private() && f.is_static() && f.is_final()
+    assert f.is_synchronized() && f.is_constructor() && f.is_declared_synchronized()
+    assert f.contains(ACC_PUBLIC | ACC_STATIC)
+
+    // All standard MapItemType codes round-trip
+    let codes: [u16; 21] = [
+        0x0000u16, 0x0001u16, 0x0002u16, 0x0003u16, 0x0004u16, 0x0005u16, 0x0006u16,
+        0x0007u16, 0x0008u16, 0x1000u16, 0x1001u16, 0x1002u16, 0x1003u16, 0x2000u16,
+        0x2001u16, 0x2002u16, 0x2003u16, 0x2004u16, 0x2005u16, 0x2006u16, 0xF000u16,
+    ]
+    let i: u64 = 0u64
+    while i < 21u64 {
+        let t: MapItemType = MapItemType.from_u16(codes[i])?
+        assert t.to_u16() == codes[i]
+        i += 1u64
+    }
+    let bad: Result<MapItemType, DexError> = try { MapItemType.from_u16(0x9999u16)? }
+    assert bad is .Err(.InvalidMapItemType { code: 0x9999u16 })
+}
+
+test "out_of_bounds_indices_rejected" {
+    let raw: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let dex: DexView = DexView.open(raw.view_of())?
+    let rs: Result<StringDataView, DexError> = try { dex.string_at(dex.string_count())? }
+    assert rs is .Err(.InvalidIndex { section: .StringIds, .. })
+    let rt: Result<StringDataView, DexError> = try { dex.type_descriptor(dex.type_count())? }
+    assert rt is .Err(.InvalidIndex { section: .TypeIds, .. })
+    let rp: Result<ProtoIdItem, DexError> = try { dex.proto_at(dex.proto_count())? }
+    assert rp is .Err(.InvalidIndex { section: .ProtoIds, .. })
+    let rf: Result<FieldIdItem, DexError> = try { dex.field_at(dex.field_count())? }
+    assert rf is .Err(.InvalidIndex { section: .FieldIds, .. })
+    let rm: Result<MethodIdItem, DexError> = try { dex.method_at(dex.method_count())? }
+    assert rm is .Err(.InvalidIndex { section: .MethodIds, .. })
+    let rc: Result<ClassDefItem, DexError> = try { dex.class_def_at(dex.class_def_count())? }
+    assert rc is .Err(.InvalidIndex { section: .ClassDefs, .. })
+}
+
+test "empty_dex_minimal_valid" {
+    let w: DexWriter = DexWriter.new()
+    let raw: Vec<u8> = w.finish()?
+    let dex: DexView = DexView.open(raw.view_of())?
+    assert dex.string_count() == 0u32
+    assert dex.class_def_count() == 0u32
+    assert dex.find_string_id_mutf8("missing")? == .None
+    assert dex.find_class_def("LMissing;")? == .None
+    let it: MapListIter = dex.map_list()?
+    assert it.remaining() == 2u32 // HeaderItem + MapList
+}
+
+test "method_handle_types_and_opcode_names" {
+    let i: u16 = 0u16
+    while i <= 8u16 {
+        let _ = MethodHandleType.from_u16(i)?
+        i += 1u16
+    }
+    let bad_mh: Result<MethodHandleType, DexError> = try { MethodHandleType.from_u16(9u16)? }
+    assert bad_mh is .Err(.InvalidMethodHandleType { code: 9u16 })
+
+    assert opcode_name(0x00u8) == "nop"
+    assert opcode_name(0x0Eu8) == "return-void"
+    assert opcode_name(0x6Eu8) == "invoke-virtual"
+    assert opcode_name(0x74u8) == "invoke-virtual/range"
+    assert opcode_name(0xFAu8) == "invoke-polymorphic"
+    assert opcode_name(0xFFu8) == "const-method-type"
+    assert opcode_name(0xE5u8) == "unused"
+}
+
+test "type_descriptor_edge_cases" {
+    assert is_class_descriptor("La/b/C;")
+    assert !is_class_descriptor("L;")
+    assert is_array_descriptor("[I")
+    assert !is_array_descriptor("[")
+    assert descriptor_to_java_name("Z")? == "boolean"
+    assert descriptor_to_java_name("B")? == "byte"
+    assert descriptor_to_java_name("S")? == "short"
+    assert descriptor_to_java_name("C")? == "char"
+    assert descriptor_to_java_name("I")? == "int"
+    assert descriptor_to_java_name("J")? == "long"
+    assert descriptor_to_java_name("F")? == "float"
+    assert descriptor_to_java_name("D")? == "double"
+    assert descriptor_to_java_name("V")? == "void"
+}
+
+test "single_pass_class_data_header_streaming" {
+    let raw: Vec<u8> = build_rich_dex(.V035, .Little)?
+    let dex: DexView = DexView.open(raw.view_of())?
+    let .Some(hello) = dex.find_class_def("Lcom/example/Hello;")? else { assert false; return }
+    let hdr: ClassDataHeader = parse_class_data_header(dex, hello.class_data_off)?
+    assert hdr.static_fields_size == 2u32
+    assert hdr.instance_fields_size == 2u32
+    assert hdr.direct_methods_size == 2u32
+    assert hdr.virtual_methods_size == 1u32
+
+    let data: [u8] = dex.bytes()
+    let sf_it: EncodedFieldIter = EncodedFieldIter.new(data, hdr.body_off, hdr.static_fields_size)
+    let sf_cnt: u32 = 0u32
+    while sf_it.next()?.is_some() { sf_cnt += 1u32 }
+    assert sf_cnt == 2u32
+
+    let inf_it: EncodedFieldIter = EncodedFieldIter.new(data, sf_it.offset(), hdr.instance_fields_size)
+    let inf_cnt: u32 = 0u32
+    while inf_it.next()?.is_some() { inf_cnt += 1u32 }
+    assert inf_cnt == 2u32
+
+    let dm_it: EncodedMethodIter = EncodedMethodIter.new(data, inf_it.offset(), hdr.direct_methods_size)
+    let dm_cnt: u32 = 0u32
+    while dm_it.next()?.is_some() { dm_cnt += 1u32 }
+    assert dm_cnt == 2u32
+
+    let vm_it: EncodedMethodIter = EncodedMethodIter.new(data, dm_it.offset(), hdr.virtual_methods_size)
+    let vm_cnt: u32 = 0u32
+    while vm_it.next()?.is_some() { vm_cnt += 1u32 }
+    assert vm_cnt == 1u32
+}
+
+test "marker_interface_without_class_data" {
+    let w: DexWriter = DexWriter.new()
+    w.add_class(ClassDefSpec {
+        descriptor: "Lcom/example/Marker;",
+        access_flags: ACC_PUBLIC | ACC_INTERFACE | ACC_ABSTRACT,
+        superclass: .Some("Ljava/lang/Object;"),
+        interfaces: [],
+        source_file: .None,
+        static_fields: [],
+        instance_fields: [],
+        direct_methods: [],
+        virtual_methods: [],
+        static_values: [],
+        class_annotations: [],
+    })
+    let raw: Vec<u8> = w.finish()?
+    let dex: DexView = DexView.open(raw.view_of())?
+    assert dex.class_def_count() == 1u32
+    let cls: ClassDefItem = dex.class_def_at(0u32)?
+    assert cls.class_data_off == 0u32
+    assert dex.class_data(cls)?.is_none()
+    assert cls.source_file() == .None
+    assert dex.interfaces_of(cls)?.remaining() == 0u32
+    assert dex.static_values(cls.static_values_off)?.len() == 0u64
+    assert dex.annotations_directory(cls.annotations_off)?.is_none()
+}
+
+test "multiple_tries_and_distinct_catch_handlers" {
+    let w: DexWriter = DexWriter.new()
+    // 10 code units (even), 2 tries pointing to 2 distinct handlers (typed-only + catch-all-only)
+    let insns: Vec<u16> = [
+        0x0000u16, 0x0000u16, 0x0000u16, 0x0000u16,
+        0x000Eu16, 0x000Du16, 0x000Eu16, 0x000Du16,
+        0x000Eu16, 0x000Eu16,
+    ]
+    let tries: Vec<TrySpec> = [
+        TrySpec { start_addr: 0u32, insn_count: 2u16, handler_index: 0u32 },
+        TrySpec { start_addr: 2u32, insn_count: 2u16, handler_index: 1u32 },
+    ]
+    let handlers: Vec<CatchHandlerSpec> = [
+        CatchHandlerSpec {
+            typed_descriptors: ["Ljava/io/IOException;", "Ljava/lang/RuntimeException;"],
+            typed_addrs: [5u32, 7u32],
+            catch_all_addr: .None,
+        },
+        CatchHandlerSpec {
+            typed_descriptors: [],
+            typed_addrs: [],
+            catch_all_addr: .Some(9u32),
+        },
+    ]
+    w.add_class(ClassDefSpec {
+        descriptor: "Lcom/example/TryBox;",
+        access_flags: ACC_PUBLIC,
+        superclass: .Some("Ljava/lang/Object;"),
+        interfaces: [],
+        source_file: .Some("TryBox.java"),
+        static_fields: [],
+        instance_fields: [],
+        direct_methods: [
+            MethodDefSpec {
+                name: "run",
+                return_type: "V",
+                param_types: [],
+                access_flags: ACC_PUBLIC | ACC_STATIC,
+                code: .Some(CodeSpec {
+                    registers_size: 2u16, ins_size: 0u16, outs_size: 0u16,
+                    insns: move insns, tries: move tries, handlers: move handlers,
+                }),
+            },
+        ],
+        virtual_methods: [],
+        static_values: [],
+        class_annotations: [],
+    })
+    let raw: Vec<u8> = w.finish()?
+    let dex: DexView = DexView.open(raw.view_of())?
+    let cls: ClassDefItem = dex.class_def_at(0u32)?
+    let .Some(cd) = dex.class_data(cls)? else { assert false; return }
+    let dm: EncodedMethodIter = cd.direct_methods()
+    let .Some(em) = dm.next()? else { assert false; return }
+    let .Some(code) = dex.code_item(em.code_off)? else { assert false; return }
+    assert code.tries_size == 2u16
+    let tit: TryItemIter = code.tries()
+    let .Some(t0) = tit.next() else { assert false; return }
+    let .Some(t1) = tit.next() else { assert false; return }
+    assert tit.next() == .None
+
+    let h0: CatchHandlerIter = code.catch_handlers_for(t0.handler_off)?
+    let .Some(c0) = h0.next()? else { assert false; return }
+    let .Some(c1) = h0.next()? else { assert false; return }
+    assert h0.next()? == .None
+    assert c0.addr == 5u32 && c1.addr == 7u32
+    assert c0.type_idx.is_some() && c1.type_idx.is_some()
+
+    let h1: CatchHandlerIter = code.catch_handlers_for(t1.handler_off)?
+    let .Some(ca) = h1.next()? else { assert false; return }
+    assert ca.type_idx == .None && ca.addr == 9u32
+    assert h1.next()? == .None
+}
+
+test "dalvik_4rcc_const_wide_high16_and_invalid_opcode" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 4rcc: invoke-polymorphic/range {v4..v6} (count=3), method@7, proto@2 -> 0x03FB, 7, 4, 2
+    b.push_u16_le(0x03FBu16)
+    b.push_u16_le(7u16)
+    b.push_u16_le(4u16)
+    b.push_u16_le(2u16)
+    // 21h wide: const-wide/high16 v2, 0x3FF0000000000000 (1.0d) -> 0x0219, 0x3FF0
+    b.push_u16_le(0x0219u16)
+    b.push_u16_le(0x3FF0u16)
+    // Unused opcode 0x3E
+    b.push_u16_le(0x003Eu16)
+
+    let it: DalvikInsnIter = DalvikInsnIter.from_raw(b.view_of(), .Little)
+    let .Some(i0) = it.next()? else { assert false; return }
+    assert i0.format == .F4rcc && i0.reg_count == 3u8 && i0.r0 == 4u16 && i0.ref_idx == 7u32 && i0.proto_idx == 2u16
+    let .Some(i1) = it.next()? else { assert false; return }
+    assert i1.format == .F21h && i1.r0 == 2u16 && i1.imm == 0x3FF0_0000_0000_0000i64
+    let r_bad: Result<Option<DalvikInsn>, DexError> = try { it.next()? }
+    assert r_bad is .Err(.InvalidInstruction { opcode: 0x3Eu8, .. })
+}
+
+test "mutf8_nul_utf16_ordering_and_buffer_too_small" {
+    // 0xC0 0x80 represents U+0000, which sorts before 'A' (U+0041)
+    let nul: [u8; 2] = [0xC0u8, 0x80u8]
+    assert compare_mutf8_utf16(nul[0u64..2u64], "A") == .Less
+    assert compare_mutf8_utf16("A", nul[0u64..2u64]) == .Greater
+
+    let tiny: [u8; 2] = [0u8; 2]
+    let err: Result<u64, DexError> = try { decode_mutf8_into("hello", mut tiny[0u64..2u64])? }
+    assert err is .Err(.BufferTooSmall { needed: 5u64, available: 2u64 })
+}
+
+test "encoded_value_invalid_tag_and_arg_rejected" {
+    // Unknown tag 0x01
+    let r1: Result<(EncodedValue, u64), DexError> = try { parse_encoded_value_at([0x01u8, 0x00u8], 0u64, 0u32)? }
+    assert r1 is .Err(.InvalidEncodedValue { tag: 0x01u8, .. })
+    // VALUE_BYTE with arg != 0 (arg=1 -> 0x20)
+    let r2: Result<(EncodedValue, u64), DexError> = try { parse_encoded_value_at([0x20u8, 0x00u8, 0x00u8], 0u64, 0u32)? }
+    assert r2 is .Err(.InvalidEncodedValue { tag: 0x00u8, arg: 1u8 })
+    // VALUE_BOOLEAN with arg = 2 (0x5F)
+    let r3: Result<(EncodedValue, u64), DexError> = try { parse_encoded_value_at([0x5Fu8], 0u64, 0u32)? }
+    assert r3 is .Err(.InvalidEncodedValue { tag: 0x1Fu8, arg: 2u8 })
+    // VALUE_SHORT with arg = 2 (3 bytes > 2)
+    let r4: Result<(EncodedValue, u64), DexError> = try { parse_encoded_value_at([0x42u8, 0u8, 0u8, 0u8], 0u64, 0u32)? }
+    assert r4 is .Err(.InvalidEncodedValue { tag: 0x02u8, arg: 2u8 })
+}

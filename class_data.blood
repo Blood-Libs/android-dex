@@ -1,0 +1,244 @@
+/// Zero-allocation DEX `class_data_item` parser and delta-decoding iterators
+/// (`ClassDataHeader`, `ClassDataView`, `EncodedFieldIter`, `EncodedMethodIter`).
+namespace android_dex
+
+/// Decoded header counts of a `class_data_item`.
+@derive(Copy, Eq, Show)
+pub struct ClassDataHeader {
+    pub static_fields_size: u32
+    pub instance_fields_size: u32
+    pub direct_methods_size: u32
+    pub virtual_methods_size: u32
+    /// Byte offset inside the DEX image immediately following the four `uleb128` counts.
+    pub body_off: u64
+}
+
+/// Decoded `encoded_field` (with delta already accumulated into absolute `field_idx`).
+@derive(Copy, Eq, Show)
+pub struct EncodedField {
+    pub field_idx: u32
+    pub access_flags: AccessFlags
+}
+
+/// Decoded `encoded_method` (with delta already accumulated into absolute `method_idx`).
+@derive(Copy, Eq, Show)
+pub struct EncodedMethod {
+    pub method_idx: u32
+    pub access_flags: AccessFlags
+    pub code_off: u32
+}
+
+/// Zero-allocation delta-decoding iterator over `encoded_field` entries.
+@derive(Copy)
+pub struct EncodedFieldIter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining: u32
+    priv prev_idx: u32
+}
+
+/// Construct an `EncodedFieldIter` at byte `offset` for `count` fields.
+@inline(always)
+pub fn EncodedFieldIter.new(data: [u8], offset: u64, count: u32) -> EncodedFieldIter {
+    EncodedFieldIter {
+        data,
+        pos: offset,
+        remaining: count,
+        prev_idx: 0u32,
+    }
+}
+
+/// Remaining fields to decode.
+@inline(always)
+pub fn EncodedFieldIter.remaining(it: EncodedFieldIter) -> u32 {
+    it.remaining
+}
+
+/// Current byte offset inside the DEX image.
+@inline(always)
+pub fn EncodedFieldIter.offset(it: EncodedFieldIter) -> u64 {
+    it.pos
+}
+
+/// Decode the next `EncodedField` (zero heap allocations).
+@inline(always)
+pub fn EncodedFieldIter.next(mut it: EncodedFieldIter) -> Option<EncodedField> fails { DexError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let d: LebU32 = read_uleb128(it.data, it.pos)?
+    let flags: LebU32 = read_uleb128(it.data, d.next)?
+    if d.value > 0xFFFF_FFFFu32 - it.prev_idx {
+        fail .Leb128Overflow { offset: it.pos }
+    }
+    let idx: u32 = it.prev_idx + d.value
+    it.prev_idx = idx
+    it.pos = flags.next
+    it.remaining -= 1u32
+    .Some(EncodedField {
+        field_idx: idx,
+        access_flags: AccessFlags { bits: flags.value },
+    })
+}
+
+/// Advance past all remaining fields and return the byte offset immediately after the array.
+pub fn EncodedFieldIter.skip_remaining(mut it: EncodedFieldIter) -> u64 fails { DexError } {
+    while it.remaining > 0u32 {
+        let _ = it.next()?
+    }
+    it.pos
+}
+
+/// Zero-allocation delta-decoding iterator over `encoded_method` entries.
+@derive(Copy)
+pub struct EncodedMethodIter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining: u32
+    priv prev_idx: u32
+}
+
+/// Construct an `EncodedMethodIter` at byte `offset` for `count` methods.
+@inline(always)
+pub fn EncodedMethodIter.new(data: [u8], offset: u64, count: u32) -> EncodedMethodIter {
+    EncodedMethodIter {
+        data,
+        pos: offset,
+        remaining: count,
+        prev_idx: 0u32,
+    }
+}
+
+/// Remaining methods to decode.
+@inline(always)
+pub fn EncodedMethodIter.remaining(it: EncodedMethodIter) -> u32 {
+    it.remaining
+}
+
+/// Current byte offset inside the DEX image.
+@inline(always)
+pub fn EncodedMethodIter.offset(it: EncodedMethodIter) -> u64 {
+    it.pos
+}
+
+/// Decode the next `EncodedMethod` (zero heap allocations).
+@inline(always)
+pub fn EncodedMethodIter.next(mut it: EncodedMethodIter) -> Option<EncodedMethod> fails { DexError } {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let d: LebU32 = read_uleb128(it.data, it.pos)?
+    let flags: LebU32 = read_uleb128(it.data, d.next)?
+    let code_off: LebU32 = read_uleb128(it.data, flags.next)?
+    if d.value > 0xFFFF_FFFFu32 - it.prev_idx {
+        fail .Leb128Overflow { offset: it.pos }
+    }
+    let idx: u32 = it.prev_idx + d.value
+    it.prev_idx = idx
+    it.pos = code_off.next
+    it.remaining -= 1u32
+    .Some(EncodedMethod {
+        method_idx: idx,
+        access_flags: AccessFlags { bits: flags.value },
+        code_off: code_off.value,
+    })
+}
+
+/// Advance past all remaining methods and return the byte offset immediately after the array.
+pub fn EncodedMethodIter.skip_remaining(mut it: EncodedMethodIter) -> u64 fails { DexError } {
+    while it.remaining > 0u32 {
+        let _ = it.next()?
+    }
+    it.pos
+}
+
+/// Parse just the 4 `uleb128` counts of a `class_data_item` at `class_data_off` (zero allocs).
+pub fn parse_class_data_header(dex: DexView, class_data_off: u32) -> ClassDataHeader fails { DexError } {
+    dex.check_data_offset(class_data_off)?
+    let data: [u8] = dex.bytes()
+    let r0: LebU32 = read_uleb128(data, class_data_off.to_u64())?
+    let r1: LebU32 = read_uleb128(data, r0.next)?
+    let r2: LebU32 = read_uleb128(data, r1.next)?
+    let r3: LebU32 = read_uleb128(data, r2.next)?
+    ClassDataHeader {
+        static_fields_size: r0.value,
+        instance_fields_size: r1.value,
+        direct_methods_size: r2.value,
+        virtual_methods_size: r3.value,
+        body_off: r3.next,
+    }
+}
+
+/// Zero-allocation view of a `class_data_item` providing independent iterators over all four lists.
+@derive(Copy)
+pub struct ClassDataView {
+    priv data: [u8]
+    pub static_fields_size: u32
+    pub instance_fields_size: u32
+    pub direct_methods_size: u32
+    pub virtual_methods_size: u32
+    priv static_fields_off: u64
+    priv instance_fields_off: u64
+    priv direct_methods_off: u64
+    priv virtual_methods_off: u64
+}
+
+/// Parse a `class_data_item` at `class_data_off` and index the four sub-list offsets (zero allocs).
+pub fn ClassDataView.parse(dex: DexView, class_data_off: u32) -> ClassDataView fails { DexError } {
+    let hdr: ClassDataHeader = parse_class_data_header(dex, class_data_off)?
+    let data: [u8] = dex.bytes()
+
+    let sf_off: u64 = hdr.body_off
+    let sf_it: EncodedFieldIter = EncodedFieldIter.new(data, sf_off, hdr.static_fields_size)
+    let if_off: u64 = sf_it.skip_remaining()?
+
+    let if_it: EncodedFieldIter = EncodedFieldIter.new(data, if_off, hdr.instance_fields_size)
+    let dm_off: u64 = if_it.skip_remaining()?
+
+    let dm_it: EncodedMethodIter = EncodedMethodIter.new(data, dm_off, hdr.direct_methods_size)
+    let vm_off: u64 = dm_it.skip_remaining()?
+
+    ClassDataView {
+        data,
+        static_fields_size: hdr.static_fields_size,
+        instance_fields_size: hdr.instance_fields_size,
+        direct_methods_size: hdr.direct_methods_size,
+        virtual_methods_size: hdr.virtual_methods_size,
+        static_fields_off: sf_off,
+        instance_fields_off: if_off,
+        direct_methods_off: dm_off,
+        virtual_methods_off: vm_off,
+    }
+}
+
+/// Zero-alloc iterator over static fields.
+@inline(always)
+pub fn ClassDataView.static_fields(v: ClassDataView) -> EncodedFieldIter {
+    EncodedFieldIter.new(v.data, v.static_fields_off, v.static_fields_size)
+}
+
+/// Zero-alloc iterator over instance fields.
+@inline(always)
+pub fn ClassDataView.instance_fields(v: ClassDataView) -> EncodedFieldIter {
+    EncodedFieldIter.new(v.data, v.instance_fields_off, v.instance_fields_size)
+}
+
+/// Zero-alloc iterator over direct methods (`static`, `private`, constructors).
+@inline(always)
+pub fn ClassDataView.direct_methods(v: ClassDataView) -> EncodedMethodIter {
+    EncodedMethodIter.new(v.data, v.direct_methods_off, v.direct_methods_size)
+}
+
+/// Zero-alloc iterator over virtual methods.
+@inline(always)
+pub fn ClassDataView.virtual_methods(v: ClassDataView) -> EncodedMethodIter {
+    EncodedMethodIter.new(v.data, v.virtual_methods_off, v.virtual_methods_size)
+}
+
+/// Convenience helper on `DexView`: parse `cls.class_data_off`, returning `.None` when `0`.
+pub fn DexView.class_data(dex: DexView, cls: ClassDefItem) -> Option<ClassDataView> fails { DexError } {
+    if cls.class_data_off == 0u32 {
+        return .None
+    }
+    .Some(ClassDataView.parse(dex, cls.class_data_off)?)
+}

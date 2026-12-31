@@ -1,0 +1,1473 @@
+/// Canonical Android `.dex` (v035–v041) binary builder (`DexWriter`).
+///
+/// Automatically deduplicates and sorts `string_ids` (unsigned UTF-16 code-unit order),
+/// `type_ids`, `proto_ids`, `field_ids`, `method_ids`, `type_list`s, builds `class_defs`,
+/// `class_data_item`s (delta-encoded), `code_item`s (Dalvik bytecode + `try_item` +
+/// `encoded_catch_handler_list`), `encoded_array_item`s (static values), annotations,
+/// `map_list`, and seals the 112-byte header with exact **SHA-1** and **Adler-32** digests.
+namespace android_dex
+
+// ---------------------------------------------------------------------------
+// 1. Public Builder Spec Types
+// ---------------------------------------------------------------------------
+
+/// Specification for one typed catch clause inside a `CatchHandlerSpec`.
+@derive(Copy, Eq, Show)
+pub struct TypedCatchSpec {
+    pub type_descriptor_idx: u32
+    pub addr: u32
+}
+
+/// High-level catch handler specification for a `CodeSpec`.
+pub struct CatchHandlerSpec {
+    /// Typed exception class descriptors (e.g. `"Ljava/lang/Exception;"`) paired with handler PCs.
+    pub typed_descriptors: Vec<str>
+    pub typed_addrs: Vec<u32>
+    /// Optional catch-all handler PC (`.Some(pc)` emits negative/zero `sleb128` size + `catch_all_addr`).
+    pub catch_all_addr: Option<u32>
+}
+
+/// High-level `try_item` specification referencing an index into `CodeSpec.handlers`.
+@derive(Copy, Eq, Show)
+pub struct TrySpec {
+    pub start_addr: u32
+    pub insn_count: u16
+    /// Index into `CodeSpec.handlers` (0-based).
+    pub handler_index: u32
+}
+
+/// High-level `code_item` specification for a concrete method.
+pub struct CodeSpec {
+    pub registers_size: u16
+    pub ins_size: u16
+    pub outs_size: u16
+    /// 16-bit Dalvik code units.
+    pub insns: Vec<u16>
+    pub tries: Vec<TrySpec>
+    pub handlers: Vec<CatchHandlerSpec>
+}
+
+/// Field definition attached to a `ClassDefSpec`.
+pub struct FieldDefSpec {
+    pub name: str
+    pub type_descriptor: str
+    pub access_flags: u32
+}
+
+/// Method definition attached to a `ClassDefSpec`.
+pub struct MethodDefSpec {
+    pub name: str
+    pub return_type: str
+    pub param_types: Vec<str>
+    pub access_flags: u32
+    pub code: Option<CodeSpec>
+}
+
+/// Annotation element value for `AnnotationSpec` (references by string/descriptor or scalar).
+pub enum AnnotationValSpec {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    String(str),
+    Type(str),
+    Null,
+    Boolean(bool),
+    Array(Vec<AnnotationValSpec>),
+}
+
+/// Single key-value pair in an `AnnotationSpec`.
+pub struct AnnotationElemSpec {
+    pub name: str
+    pub value: AnnotationValSpec
+}
+
+/// High-level annotation attached to a class in `ClassDefSpec`.
+pub struct AnnotationSpec {
+    pub visibility: AnnotationVisibility
+    pub type_descriptor: str
+    pub elements: Vec<AnnotationElemSpec>
+}
+
+/// Complete class specification accepted by `DexWriter.add_class`.
+pub struct ClassDefSpec {
+    pub descriptor: str
+    pub access_flags: u32
+    pub superclass: Option<str>
+    pub interfaces: Vec<str>
+    pub source_file: Option<str>
+    pub static_fields: Vec<FieldDefSpec>
+    pub instance_fields: Vec<FieldDefSpec>
+    pub direct_methods: Vec<MethodDefSpec>
+    pub virtual_methods: Vec<MethodDefSpec>
+    pub static_values: Vec<AnnotationValSpec>
+    pub class_annotations: Vec<AnnotationSpec>
+}
+
+// ---------------------------------------------------------------------------
+// 2. Internal Normalized Builder Records
+// ---------------------------------------------------------------------------
+
+priv struct RawProtoKey {
+    priv return_type: str
+    priv params: Vec<str>
+}
+
+priv struct RawFieldKey {
+    priv class_desc: str
+    priv type_desc: str
+    priv name: str
+}
+
+priv struct RawMethodKey {
+    priv class_desc: str
+    priv name: str
+    priv return_type: str
+    priv params: Vec<str>
+}
+
+priv struct ResolvedProto {
+    priv shorty_idx: u32
+    priv return_type_idx: u32
+    priv param_type_ids: Vec<u16>
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedField {
+    priv class_idx: u16
+    priv type_idx: u16
+    priv name_idx: u32
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedMethod {
+    priv class_idx: u16
+    priv proto_idx: u16
+    priv name_idx: u32
+}
+
+@derive(Copy, Eq)
+priv struct EncodedFieldOut {
+    priv field_idx: u32
+    priv access_flags: u32
+}
+
+@derive(Copy, Eq)
+priv struct EncodedMethodOut {
+    priv method_idx: u32
+    priv access_flags: u32
+    priv code_off: u32
+}
+
+@derive(Copy, Eq)
+priv struct MapEntryOut {
+    priv item_type: u16
+    priv size: u32
+    priv offset: u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. Encoding Helpers (`encoded_value`, shorty, alignment, patching)
+// ---------------------------------------------------------------------------
+
+/// Compute the DEX shorty descriptor string from `return_type` and `param_types`.
+pub fn compute_shorty(return_type: str, param_types: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + param_types.len())
+    let rb: [u8] = return_type
+    if rb.len() == 0u64 {
+        out.push_byte('V')
+    } else if rb[0] == 'L' || rb[0] == '[' {
+        out.push_byte('L')
+    } else {
+        out.push_byte(rb[0])
+    }
+    let i: u64 = 0u64
+    while i < param_types.len() {
+        let pb: [u8] = param_types[i]
+        if pb.len() > 0u64 {
+            if pb[0] == 'L' || pb[0] == '[' {
+                out.push_byte('L')
+            } else {
+                out.push_byte(pb[0])
+            }
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "V" }
+}
+
+priv fn push_signed_encoded(mut out: std.bytes.Bytes, tag: u8, v: i64, max_bytes: u64) {
+    // Find minimal byte length `1..=max_bytes` whose sign-extension equals `v`.
+    let len: u64 = 1u64
+    while len < max_bytes {
+        let shift: u64 = 64u64 - len * 8u64
+        let trunc: i64 = (v << shift.to_i64()) >> shift.to_i64()
+        if trunc == v {
+            break
+        }
+        len += 1u64
+    }
+    let arg: u8 = (len - 1u64).to_u8()
+    out.push_byte((arg << 5u8) | tag)
+    let u: u64 = v.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(((u >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn push_unsigned_encoded(mut out: std.bytes.Bytes, tag: u8, v: u64, max_bytes: u64) {
+    let len: u64 = 1u64
+    while len < max_bytes {
+        if (v >> (len * 8u64)) == 0u64 {
+            break
+        }
+        len += 1u64
+    }
+    let arg: u8 = (len - 1u64).to_u8()
+    out.push_byte((arg << 5u8) | tag)
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn push_right_zero_encoded(mut out: std.bytes.Bytes, tag: u8, bits: u64, width: u64) {
+    // Strip trailing zero low-order bytes (keep at least 1 high-order byte).
+    let low_zeros: u64 = 0u64
+    while low_zeros + 1u64 < width {
+        if ((bits >> (low_zeros * 8u64)) & 0xFFu64) != 0u64 {
+            break
+        }
+        low_zeros += 1u64
+    }
+    let len: u64 = width - low_zeros
+    let arg: u8 = (len - 1u64).to_u8()
+    out.push_byte((arg << 5u8) | tag)
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(((bits >> ((low_zeros + i) * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+/// Encode a resolved `EncodedValue` directly into `out`.
+pub fn write_encoded_value(mut out: std.bytes.Bytes, val: EncodedValue) {
+    match val {
+        .Byte(v) => {
+            out.push_byte(VALUE_BYTE)
+            out.push_byte(v.to_u8())
+        },
+        .Short(v) => push_signed_encoded(mut out, VALUE_SHORT, v.to_i64(), 2u64),
+        .Char(v) => push_unsigned_encoded(mut out, VALUE_CHAR, v.to_u64(), 2u64),
+        .Int(v) => push_signed_encoded(mut out, VALUE_INT, v.to_i64(), 4u64),
+        .Long(v) => push_signed_encoded(mut out, VALUE_LONG, v, 8u64),
+        .Float(bits) => push_right_zero_encoded(mut out, VALUE_FLOAT, bits.to_u64(), 4u64),
+        .Double(bits) => push_right_zero_encoded(mut out, VALUE_DOUBLE, bits, 8u64),
+        .MethodType(idx) => push_unsigned_encoded(mut out, VALUE_METHOD_TYPE, idx.to_u64(), 4u64),
+        .MethodHandle(idx) => push_unsigned_encoded(mut out, VALUE_METHOD_HANDLE, idx.to_u64(), 4u64),
+        .String(idx) => push_unsigned_encoded(mut out, VALUE_STRING, idx.to_u64(), 4u64),
+        .Type(idx) => push_unsigned_encoded(mut out, VALUE_TYPE, idx.to_u64(), 4u64),
+        .Field(idx) => push_unsigned_encoded(mut out, VALUE_FIELD, idx.to_u64(), 4u64),
+        .Method(idx) => push_unsigned_encoded(mut out, VALUE_METHOD, idx.to_u64(), 4u64),
+        .Enum(idx) => push_unsigned_encoded(mut out, VALUE_ENUM, idx.to_u64(), 4u64),
+        .Array(items) => {
+            out.push_byte(VALUE_ARRAY)
+            write_uleb128(mut out, items.len().to_u32())
+            let i: u64 = 0u64
+            while i < items.len() {
+                write_encoded_value(mut out, items[i])
+                i += 1u64
+            }
+        },
+        .Annotation(ann) => {
+            out.push_byte(VALUE_ANNOTATION)
+            write_uleb128(mut out, ann.type_idx)
+            write_uleb128(mut out, ann.elements.len().to_u32())
+            let i: u64 = 0u64
+            while i < ann.elements.len() {
+                write_uleb128(mut out, ann.elements[i].name_idx)
+                write_encoded_value(mut out, ann.elements[i].value)
+                i += 1u64
+            }
+        },
+        .Null => out.push_byte(VALUE_NULL),
+        .Boolean(b) => {
+            let arg: u8 = if b { 1u8 } else { 0u8 }
+            out.push_byte((arg << 5u8) | VALUE_BOOLEAN)
+        },
+    }
+}
+
+priv fn align4(mut out: std.bytes.Bytes) {
+    let rem: u64 = out.len() & 3u64
+    if rem != 0u64 {
+        let pad: u64 = 4u64 - rem
+        let i: u64 = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn patch_u32(mut buf: std.bytes.Bytes, off: u64, v: u32, endian: Endian) {
+    let s: [u8] = buf.slice_mut(off, off + 4u64)
+    match endian {
+        .Little => {
+            s[0] = (v & 0xFFu32).to_u8()
+            s[1] = ((v >> 8u32) & 0xFFu32).to_u8()
+            s[2] = ((v >> 16u32) & 0xFFu32).to_u8()
+            s[3] = ((v >> 24u32) & 0xFFu32).to_u8()
+        },
+        .Big => {
+            s[0] = ((v >> 24u32) & 0xFFu32).to_u8()
+            s[1] = ((v >> 16u32) & 0xFFu32).to_u8()
+            s[2] = ((v >> 8u32) & 0xFFu32).to_u8()
+            s[3] = (v & 0xFFu32).to_u8()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. DexWriter
+// ---------------------------------------------------------------------------
+
+/// Canonical `.dex` file builder supporting DEX v035–v041 and Little/Big Endian output.
+pub struct DexWriter {
+    priv version: DexVersion
+    priv endian: Endian
+    priv strings: Vec<str>
+    priv types: Vec<str>
+    priv protos: Vec<RawProtoKey>
+    priv fields: Vec<RawFieldKey>
+    priv methods: Vec<RawMethodKey>
+    priv classes: Vec<ClassDefSpec>
+}
+
+/// Create a new `DexWriter` targeting DEX v035 little-endian (standard Android default).
+pub fn DexWriter.new() -> DexWriter {
+    DexWriter {
+        version: .V035,
+        endian: .Little,
+        strings: [],
+        types: [],
+        protos: [],
+        fields: [],
+        methods: [],
+        classes: [],
+    }
+}
+
+/// Create a new `DexWriter` targeting a specific `DexVersion` and `Endian`.
+pub fn DexWriter.with_config(version: DexVersion, endian: Endian) -> DexWriter {
+    DexWriter {
+        version,
+        endian,
+        strings: [],
+        types: [],
+        protos: [],
+        fields: [],
+        methods: [],
+        classes: [],
+    }
+}
+
+/// Register a string into the string pool (deduplicated & sorted at `finish()`).
+pub fn DexWriter.add_string(mut w: DexWriter, s: str) {
+    w.strings.push(s.clone())
+}
+
+/// Register a type descriptor (e.g. `"Ljava/lang/Object;"`, `"I"`, `"[B"`).
+pub fn DexWriter.add_type(mut w: DexWriter, desc: str) {
+    w.strings.push(desc.clone())
+    w.types.push(desc.clone())
+}
+
+/// Register a method prototype `(return_type, param_types)`.
+pub fn DexWriter.add_proto(mut w: DexWriter, return_type: str, param_types: Vec<str>) {
+    w.add_type(return_type)
+    let params_copy: Vec<str> = Vec.with_capacity(param_types.len())
+    let i: u64 = 0u64
+    while i < param_types.len() {
+        w.add_type(param_types[i])
+        params_copy.push(param_types[i].clone())
+        i += 1u64
+    }
+    let shorty: str = compute_shorty(return_type, param_types)
+    w.add_string(shorty)
+    w.protos.push(RawProtoKey { return_type: return_type.clone(), params: move params_copy })
+}
+
+/// Register a field identifier `(class_desc, type_desc, name)`.
+pub fn DexWriter.add_field(mut w: DexWriter, class_desc: str, type_desc: str, name: str) {
+    w.add_type(class_desc)
+    w.add_type(type_desc)
+    w.add_string(name)
+    w.fields.push(RawFieldKey {
+        class_desc: class_desc.clone(),
+        type_desc: type_desc.clone(),
+        name: name.clone(),
+    })
+}
+
+/// Register a method identifier `(class_desc, name, return_type, param_types)`.
+pub fn DexWriter.add_method(
+    mut w: DexWriter,
+    class_desc: str,
+    name: str,
+    return_type: str,
+    param_types: Vec<str>,
+) {
+    w.add_type(class_desc)
+    w.add_string(name)
+    w.add_proto(return_type, param_types)
+    let params_copy: Vec<str> = Vec.with_capacity(param_types.len())
+    let i: u64 = 0u64
+    while i < param_types.len() {
+        params_copy.push(param_types[i].clone())
+        i += 1u64
+    }
+    w.methods.push(RawMethodKey {
+        class_desc: class_desc.clone(),
+        name: name.clone(),
+        return_type: return_type.clone(),
+        params: move params_copy,
+    })
+}
+
+priv fn collect_val_spec_refs(mut w: DexWriter, v: AnnotationValSpec) {
+    match v {
+        .String(s) => w.add_string(s),
+        .Type(t) => w.add_type(t),
+        .Array(items) => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                collect_val_spec_refs(mut w, items[i])
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Register a full class definition (its types, fields, methods, catch exception types,
+/// static values, and annotations are automatically registered into the DEX ID pools).
+pub fn DexWriter.add_class(mut w: DexWriter, move cls: ClassDefSpec) {
+    w.add_type(cls.descriptor)
+    if cls.superclass is .Some(sup) {
+        w.add_type(sup)
+    }
+    let ii: u64 = 0u64
+    while ii < cls.interfaces.len() {
+        w.add_type(cls.interfaces[ii])
+        ii += 1u64
+    }
+    if cls.source_file is .Some(sf) {
+        w.add_string(sf)
+    }
+    let fi: u64 = 0u64
+    while fi < cls.static_fields.len() {
+        w.add_field(cls.descriptor, cls.static_fields[fi].type_descriptor, cls.static_fields[fi].name)
+        fi += 1u64
+    }
+    fi = 0u64
+    while fi < cls.instance_fields.len() {
+        w.add_field(cls.descriptor, cls.instance_fields[fi].type_descriptor, cls.instance_fields[fi].name)
+        fi += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < cls.direct_methods.len() {
+        let m: MethodDefSpec = cls.direct_methods[mi]
+        w.add_method(cls.descriptor, m.name, m.return_type, m.param_types)
+        if m.code is .Some(code) {
+            let hi: u64 = 0u64
+            while hi < code.handlers.len() {
+                let ti: u64 = 0u64
+                while ti < code.handlers[hi].typed_descriptors.len() {
+                    w.add_type(code.handlers[hi].typed_descriptors[ti])
+                    ti += 1u64
+                }
+                hi += 1u64
+            }
+        }
+        mi += 1u64
+    }
+    mi = 0u64
+    while mi < cls.virtual_methods.len() {
+        let m: MethodDefSpec = cls.virtual_methods[mi]
+        w.add_method(cls.descriptor, m.name, m.return_type, m.param_types)
+        if m.code is .Some(code) {
+            let hi: u64 = 0u64
+            while hi < code.handlers.len() {
+                let ti: u64 = 0u64
+                while ti < code.handlers[hi].typed_descriptors.len() {
+                    w.add_type(code.handlers[hi].typed_descriptors[ti])
+                    ti += 1u64
+                }
+                hi += 1u64
+            }
+        }
+        mi += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < cls.static_values.len() {
+        collect_val_spec_refs(mut w, cls.static_values[vi])
+        vi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < cls.class_annotations.len() {
+        w.add_type(cls.class_annotations[ai].type_descriptor)
+        let ei: u64 = 0u64
+        while ei < cls.class_annotations[ai].elements.len() {
+            w.add_string(cls.class_annotations[ai].elements[ei].name)
+            collect_val_spec_refs(mut w, cls.class_annotations[ai].elements[ei].value)
+            ei += 1u64
+        }
+        ai += 1u64
+    }
+    w.classes.push(move cls)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Internal Sorting & Resolution Helpers for `DexWriter.finish`
+// ---------------------------------------------------------------------------
+
+priv fn compare_str_mutf8(a: str, b: str) -> Ordering {
+    let ma: Vec<u8> = encode_mutf8(a)
+    let mb: Vec<u8> = encode_mutf8(b)
+    compare_mutf8_utf16(ma.view_of(), mb.view_of())
+}
+
+priv fn compare_proto(a: ResolvedProto, b: ResolvedProto) -> Ordering {
+    if a.return_type_idx < b.return_type_idx { return .Less }
+    if a.return_type_idx > b.return_type_idx { return .Greater }
+    let na: u64 = a.param_type_ids.len()
+    let nb: u64 = b.param_type_ids.len()
+    let min_n: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < min_n {
+        if a.param_type_ids[i] < b.param_type_ids[i] { return .Less }
+        if a.param_type_ids[i] > b.param_type_ids[i] { return .Greater }
+        i += 1u64
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+priv fn compare_field(a: ResolvedField, b: ResolvedField) -> Ordering {
+    if a.class_idx < b.class_idx { return .Less }
+    if a.class_idx > b.class_idx { return .Greater }
+    if a.name_idx < b.name_idx { return .Less }
+    if a.name_idx > b.name_idx { return .Greater }
+    if a.type_idx < b.type_idx { .Less } else if a.type_idx > b.type_idx { .Greater } else { .Equal }
+}
+
+priv fn compare_method(a: ResolvedMethod, b: ResolvedMethod) -> Ordering {
+    if a.class_idx < b.class_idx { return .Less }
+    if a.class_idx > b.class_idx { return .Greater }
+    if a.name_idx < b.name_idx { return .Less }
+    if a.name_idx > b.name_idx { return .Greater }
+    if a.proto_idx < b.proto_idx { .Less } else if a.proto_idx > b.proto_idx { .Greater } else { .Equal }
+}
+
+priv fn find_string_idx(sorted: Vec<str>, s: str) -> u32 fails { DexError } {
+    let target: Vec<u8> = encode_mutf8(s)
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: Vec<u8> = encode_mutf8(sorted[mid])
+        match compare_mutf8_utf16(cur.view_of(), target.view_of()) {
+            .Equal => return mid.to_u32(),
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+        }
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn find_u32_sorted(sorted: Vec<u32>, target: u32) -> u32 fails { DexError } {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u32 = sorted[mid]
+        if cur == target { return mid.to_u32() }
+        if cur < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn find_proto_idx(sorted: Vec<ResolvedProto>, key: ResolvedProto) -> u16 fails { DexError } {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match compare_proto(sorted[mid], key) {
+            .Equal => return mid.to_u16(),
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+        }
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn find_field_idx(sorted: Vec<ResolvedField>, key: ResolvedField) -> u32 fails { DexError } {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match compare_field(sorted[mid], key) {
+            .Equal => return mid.to_u32(),
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+        }
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn find_method_idx(sorted: Vec<ResolvedMethod>, key: ResolvedMethod) -> u32 fails { DexError } {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        match compare_method(sorted[mid], key) {
+            .Equal => return mid.to_u32(),
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+        }
+    }
+    fail .InvalidWriterInput
+}
+
+priv fn resolve_val_spec(
+    v: AnnotationValSpec,
+    strings: Vec<str>,
+    type_sids: Vec<u32>,
+) -> EncodedValue fails { DexError } {
+    match v {
+        .Byte(x) => .Byte(x),
+        .Short(x) => .Short(x),
+        .Char(x) => .Char(x),
+        .Int(x) => .Int(x),
+        .Long(x) => .Long(x),
+        .Float(x) => .Float(x),
+        .Double(x) => .Double(x),
+        .String(s) => .String(find_string_idx(strings, s)?),
+        .Type(t) => {
+            let sid: u32 = find_string_idx(strings, t)?
+            .Type(find_u32_sorted(type_sids, sid)?)
+        },
+        .Null => .Null,
+        .Boolean(b) => .Boolean(b),
+        .Array(items) => {
+            let out: Vec<EncodedValue> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(resolve_val_spec(items[i], strings, type_sids)?)
+                i += 1u64
+            }
+            .Array(move out)
+        },
+    }
+}
+
+priv fn type_list_eq(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn intern_type_list(mut lists: Vec<Vec<u16>>, candidate: Vec<u16>) -> u64 {
+    let i: u64 = 0u64
+    while i < lists.len() {
+        if type_list_eq(lists[i], candidate) {
+            return i
+        }
+        i += 1u64
+    }
+    let idx: u64 = lists.len()
+    let copy: Vec<u16> = Vec.with_capacity(candidate.len())
+    let k: u64 = 0u64
+    while k < candidate.len() {
+        copy.push(candidate[k])
+        k += 1u64
+    }
+    lists.push(move copy)
+    idx
+}
+
+/// Emit a complete, canonical, checksummed & SHA-1-signed `.dex` binary image.
+pub fn DexWriter.finish(w: DexWriter) -> Vec<u8> fails { DexError } {
+    let e: Endian = w.endian
+
+    // 1. Sort & deduplicate `string_ids` in canonical DEX UTF-16 order.
+    let raw_strings: Vec<str> = Vec.with_capacity(w.strings.len())
+    let si: u64 = 0u64
+    while si < w.strings.len() {
+        raw_strings.push(w.strings[si].clone())
+        si += 1u64
+    }
+    raw_strings.sort_by { a, b => compare_str_mutf8(a, b) }
+    let strings: Vec<str> = Vec.with_capacity(raw_strings.len())
+    si = 0u64
+    while si < raw_strings.len() {
+        if strings.len() == 0u64 || strings[strings.len() - 1u64] != raw_strings[si] {
+            strings.push(raw_strings[si].clone())
+        }
+        si += 1u64
+    }
+
+    // 2. Sort & deduplicate `type_ids` by `descriptor_idx`.
+    let raw_type_sids: Vec<u32> = Vec.with_capacity(w.types.len())
+    let ti: u64 = 0u64
+    while ti < w.types.len() {
+        raw_type_sids.push(find_string_idx(strings, w.types[ti])?)
+        ti += 1u64
+    }
+    raw_type_sids.sort()
+    let type_sids: Vec<u32> = Vec.with_capacity(raw_type_sids.len())
+    ti = 0u64
+    while ti < raw_type_sids.len() {
+        if type_sids.len() == 0u64 || type_sids[type_sids.len() - 1u64] != raw_type_sids[ti] {
+            type_sids.push(raw_type_sids[ti])
+        }
+        ti += 1u64
+    }
+    if type_sids.len() > MAX_U16_TABLE_SIZE.to_u64() {
+        fail .TableOverflow { section: .TypeIds }
+    }
+
+    // 3. Sort & deduplicate `proto_ids`.
+    let raw_protos: Vec<ResolvedProto> = Vec.with_capacity(w.protos.len())
+    let pi: u64 = 0u64
+    while pi < w.protos.len() {
+        let rp: RawProtoKey = w.protos[pi]
+        let shorty_s: str = compute_shorty(rp.return_type, rp.params)
+        let shorty_idx: u32 = find_string_idx(strings, shorty_s)?
+        let ret_sid: u32 = find_string_idx(strings, rp.return_type)?
+        let ret_tid: u32 = find_u32_sorted(type_sids, ret_sid)?
+        let ptids: Vec<u16> = Vec.with_capacity(rp.params.len())
+        let k: u64 = 0u64
+        while k < rp.params.len() {
+            let psid: u32 = find_string_idx(strings, rp.params[k])?
+            ptids.push(find_u32_sorted(type_sids, psid)?.to_u16())
+            k += 1u64
+        }
+        raw_protos.push(ResolvedProto {
+            shorty_idx,
+            return_type_idx: ret_tid,
+            param_type_ids: move ptids,
+        })
+        pi += 1u64
+    }
+    raw_protos.sort_by { a, b => compare_proto(a, b) }
+    let protos: Vec<ResolvedProto> = Vec.with_capacity(raw_protos.len())
+    pi = 0u64
+    while pi < raw_protos.len() {
+        if protos.len() == 0u64 || compare_proto(protos[protos.len() - 1u64], raw_protos[pi]) != .Equal {
+            let cur: ResolvedProto = raw_protos[pi]
+            let pc: Vec<u16> = Vec.with_capacity(cur.param_type_ids.len())
+            let k: u64 = 0u64
+            while k < cur.param_type_ids.len() {
+                pc.push(cur.param_type_ids[k])
+                k += 1u64
+            }
+            protos.push(ResolvedProto {
+                shorty_idx: cur.shorty_idx,
+                return_type_idx: cur.return_type_idx,
+                param_type_ids: move pc,
+            })
+        }
+        pi += 1u64
+    }
+    if protos.len() > MAX_U16_TABLE_SIZE.to_u64() {
+        fail .TableOverflow { section: .ProtoIds }
+    }
+
+    // 4. Sort & deduplicate `field_ids`.
+    let raw_fields: Vec<ResolvedField> = Vec.with_capacity(w.fields.len())
+    let fi: u64 = 0u64
+    while fi < w.fields.len() {
+        let rf: RawFieldKey = w.fields[fi]
+        let c_tid: u16 = find_u32_sorted(type_sids, find_string_idx(strings, rf.class_desc)?)?.to_u16()
+        let t_tid: u16 = find_u32_sorted(type_sids, find_string_idx(strings, rf.type_desc)?)?.to_u16()
+        let n_sid: u32 = find_string_idx(strings, rf.name)?
+        raw_fields.push(ResolvedField { class_idx: c_tid, type_idx: t_tid, name_idx: n_sid })
+        fi += 1u64
+    }
+    raw_fields.sort_by { a, b => compare_field(a, b) }
+    let fields: Vec<ResolvedField> = Vec.with_capacity(raw_fields.len())
+    fi = 0u64
+    while fi < raw_fields.len() {
+        if fields.len() == 0u64 || fields[fields.len() - 1u64] != raw_fields[fi] {
+            fields.push(raw_fields[fi])
+        }
+        fi += 1u64
+    }
+
+    // 5. Sort & deduplicate `method_ids`.
+    let raw_methods: Vec<ResolvedMethod> = Vec.with_capacity(w.methods.len())
+    let mi: u64 = 0u64
+    while mi < w.methods.len() {
+        let rm: RawMethodKey = w.methods[mi]
+        let c_tid: u16 = find_u32_sorted(type_sids, find_string_idx(strings, rm.class_desc)?)?.to_u16()
+        let n_sid: u32 = find_string_idx(strings, rm.name)?
+        let ret_tid: u32 = find_u32_sorted(type_sids, find_string_idx(strings, rm.return_type)?)?
+        let ptids: Vec<u16> = Vec.with_capacity(rm.params.len())
+        let k: u64 = 0u64
+        while k < rm.params.len() {
+            ptids.push(find_u32_sorted(type_sids, find_string_idx(strings, rm.params[k])?)?.to_u16())
+            k += 1u64
+        }
+        let pkey: ResolvedProto = ResolvedProto {
+            shorty_idx: 0u32,
+            return_type_idx: ret_tid,
+            param_type_ids: move ptids,
+        }
+        let proto_idx: u16 = find_proto_idx(protos, pkey)?
+        raw_methods.push(ResolvedMethod { class_idx: c_tid, proto_idx, name_idx: n_sid })
+        mi += 1u64
+    }
+    raw_methods.sort_by { a, b => compare_method(a, b) }
+    let methods: Vec<ResolvedMethod> = Vec.with_capacity(raw_methods.len())
+    mi = 0u64
+    while mi < raw_methods.len() {
+        if methods.len() == 0u64 || methods[methods.len() - 1u64] != raw_methods[mi] {
+            methods.push(raw_methods[mi])
+        }
+        mi += 1u64
+    }
+
+    // 6. Emit Header (112 bytes placeholder) + Fixed ID/Def tables.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let magic: [u8; 8] = w.version.magic_bytes()
+    out.push_bytes(magic[0u64..8u64])
+    // Bytes 8..112 zero-initialized; patched at the end.
+    let hz: u64 = 8u64
+    while hz < 112u64 {
+        out.push_byte(0u8)
+        hz += 1u64
+    }
+
+    let map_entries: Vec<MapEntryOut> = []
+    map_entries.push(MapEntryOut { item_type: TYPE_HEADER_ITEM, size: 1u32, offset: 0u32 })
+
+    // string_ids table (patched after string_data_item section)
+    let string_ids_off: u32 = if strings.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    if strings.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_STRING_ID_ITEM, size: strings.len().to_u32(), offset: string_ids_off })
+        let k: u64 = 0u64
+        while k < strings.len() {
+            push_u32_endian(mut out, 0u32, e)
+            k += 1u64
+        }
+    }
+
+    // type_ids table
+    let type_ids_off: u32 = if type_sids.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    if type_sids.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_TYPE_ID_ITEM, size: type_sids.len().to_u32(), offset: type_ids_off })
+        let k: u64 = 0u64
+        while k < type_sids.len() {
+            push_u32_endian(mut out, type_sids[k], e)
+            k += 1u64
+        }
+    }
+
+    // proto_ids table (parameters_off patched after type_list section)
+    let proto_ids_off: u32 = if protos.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    let unique_type_lists: Vec<Vec<u16>> = []
+    let proto_tl_idx: Vec<i64> = Vec.with_capacity(protos.len())
+    if protos.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_PROTO_ID_ITEM, size: protos.len().to_u32(), offset: proto_ids_off })
+        let k: u64 = 0u64
+        while k < protos.len() {
+            push_u32_endian(mut out, protos[k].shorty_idx, e)
+            push_u32_endian(mut out, protos[k].return_type_idx, e)
+            push_u32_endian(mut out, 0u32, e)
+            if protos[k].param_type_ids.len() > 0u64 {
+                let idx: u64 = intern_type_list(mut unique_type_lists, protos[k].param_type_ids)
+                proto_tl_idx.push(idx.to_i64())
+            } else {
+                proto_tl_idx.push(-1i64)
+            }
+            k += 1u64
+        }
+    }
+
+    // field_ids table
+    let field_ids_off: u32 = if fields.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    if fields.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_FIELD_ID_ITEM, size: fields.len().to_u32(), offset: field_ids_off })
+        let k: u64 = 0u64
+        while k < fields.len() {
+            push_u16_endian(mut out, fields[k].class_idx, e)
+            push_u16_endian(mut out, fields[k].type_idx, e)
+            push_u32_endian(mut out, fields[k].name_idx, e)
+            k += 1u64
+        }
+    }
+
+    // method_ids table
+    let method_ids_off: u32 = if methods.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    if methods.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_METHOD_ID_ITEM, size: methods.len().to_u32(), offset: method_ids_off })
+        let k: u64 = 0u64
+        while k < methods.len() {
+            push_u16_endian(mut out, methods[k].class_idx, e)
+            push_u16_endian(mut out, methods[k].proto_idx, e)
+            push_u32_endian(mut out, methods[k].name_idx, e)
+            k += 1u64
+        }
+    }
+
+    // class_defs table (placeholders for interfaces_off, annotations_off, class_data_off, static_values_off)
+    let class_defs_off: u32 = if w.classes.len() > 0u64 { out.len().to_u32() } else { 0u32 }
+    let class_iface_tl_idx: Vec<i64> = Vec.with_capacity(w.classes.len())
+    if w.classes.len() > 0u64 {
+        map_entries.push(MapEntryOut { item_type: TYPE_CLASS_DEF_ITEM, size: w.classes.len().to_u32(), offset: class_defs_off })
+        let ci: u64 = 0u64
+        while ci < w.classes.len() {
+            let cls: ClassDefSpec = w.classes[ci]
+            let class_tid: u32 = find_u32_sorted(type_sids, find_string_idx(strings, cls.descriptor)?)?
+            let super_tid: u32 = match cls.superclass {
+                .Some(sup) => find_u32_sorted(type_sids, find_string_idx(strings, sup)?)?,
+                .None => NO_INDEX,
+            }
+            let src_sid: u32 = match cls.source_file {
+                .Some(sf) => find_string_idx(strings, sf)?,
+                .None => NO_INDEX,
+            }
+            if cls.interfaces.len() > 0u64 {
+                let itids: Vec<u16> = Vec.with_capacity(cls.interfaces.len())
+                let k: u64 = 0u64
+                while k < cls.interfaces.len() {
+                    itids.push(find_u32_sorted(type_sids, find_string_idx(strings, cls.interfaces[k])?)?.to_u16())
+                    k += 1u64
+                }
+                class_iface_tl_idx.push(intern_type_list(mut unique_type_lists, itids).to_i64())
+            } else {
+                class_iface_tl_idx.push(-1i64)
+            }
+            push_u32_endian(mut out, class_tid, e)
+            push_u32_endian(mut out, cls.access_flags, e)
+            push_u32_endian(mut out, super_tid, e)
+            push_u32_endian(mut out, 0u32, e) // interfaces_off
+            push_u32_endian(mut out, src_sid, e)
+            push_u32_endian(mut out, 0u32, e) // annotations_off
+            push_u32_endian(mut out, 0u32, e) // class_data_off
+            push_u32_endian(mut out, 0u32, e) // static_values_off
+            ci += 1u64
+        }
+    }
+
+    // 7. Data Section begins here (4-byte aligned).
+    align4(mut out)
+    let data_off: u32 = out.len().to_u32()
+
+    // 7a. `type_list` items (4-byte aligned)
+    let tl_offsets: Vec<u32> = Vec.with_capacity(unique_type_lists.len())
+    if unique_type_lists.len() > 0u64 {
+        align4(mut out)
+        let tl_section_off: u32 = out.len().to_u32()
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_TYPE_LIST,
+            size: unique_type_lists.len().to_u32(),
+            offset: tl_section_off,
+        })
+        let li: u64 = 0u64
+        while li < unique_type_lists.len() {
+            align4(mut out)
+            tl_offsets.push(out.len().to_u32())
+            let list: Vec<u16> = unique_type_lists[li]
+            push_u32_endian(mut out, list.len().to_u32(), e)
+            let k: u64 = 0u64
+            while k < list.len() {
+                push_u16_endian(mut out, list[k], e)
+                k += 1u64
+            }
+            li += 1u64
+        }
+    }
+    // Patch proto_ids.parameters_off & class_defs.interfaces_off
+    let kp: u64 = 0u64
+    while kp < proto_tl_idx.len() {
+        if proto_tl_idx[kp] >= 0i64 {
+            patch_u32(mut out, proto_ids_off.to_u64() + kp * 12u64 + 8u64, tl_offsets[proto_tl_idx[kp].to_u64()], e)
+        }
+        kp += 1u64
+    }
+    let kc: u64 = 0u64
+    while kc < class_iface_tl_idx.len() {
+        if class_iface_tl_idx[kc] >= 0i64 {
+            patch_u32(mut out, class_defs_off.to_u64() + kc * 32u64 + 12u64, tl_offsets[class_iface_tl_idx[kc].to_u64()], e)
+        }
+        kc += 1u64
+    }
+
+    // 7b. `annotation_item`, `annotation_set_item`, `annotations_directory_item`
+    let ann_item_count: u32 = 0u32
+    let ann_item_section_off: u32 = 0u32
+    let class_ann_item_offs: Vec<Vec<u32>> = Vec.with_capacity(w.classes.len())
+    let ci_a: u64 = 0u64
+    while ci_a < w.classes.len() {
+        let cls: ClassDefSpec = w.classes[ci_a]
+        let offs: Vec<u32> = Vec.with_capacity(cls.class_annotations.len())
+        let ai: u64 = 0u64
+        while ai < cls.class_annotations.len() {
+            if ann_item_count == 0u32 {
+                ann_item_section_off = out.len().to_u32()
+            }
+            offs.push(out.len().to_u32())
+            let ann: AnnotationSpec = cls.class_annotations[ai]
+            out.push_byte(ann.visibility.to_u8())
+            let ann_tid: u32 = find_u32_sorted(type_sids, find_string_idx(strings, ann.type_descriptor)?)?
+            write_uleb128(mut out, ann_tid)
+            write_uleb128(mut out, ann.elements.len().to_u32())
+            let ei: u64 = 0u64
+            while ei < ann.elements.len() {
+                let nm_sid: u32 = find_string_idx(strings, ann.elements[ei].name)?
+                write_uleb128(mut out, nm_sid)
+                let ev: EncodedValue = resolve_val_spec(ann.elements[ei].value, strings, type_sids)?
+                write_encoded_value(mut out, ev)
+                ei += 1u64
+            }
+            ann_item_count += 1u32
+            ai += 1u64
+        }
+        class_ann_item_offs.push(move offs)
+        ci_a += 1u64
+    }
+    if ann_item_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_ANNOTATION_ITEM,
+            size: ann_item_count,
+            offset: ann_item_section_off,
+        })
+    }
+
+    let ann_set_count: u32 = 0u32
+    let ann_set_section_off: u32 = 0u32
+    let class_ann_set_offs: Vec<u32> = Vec.with_capacity(w.classes.len())
+    ci_a = 0u64
+    while ci_a < class_ann_item_offs.len() {
+        let offs: Vec<u32> = class_ann_item_offs[ci_a]
+        if offs.len() > 0u64 {
+            align4(mut out)
+            if ann_set_count == 0u32 {
+                ann_set_section_off = out.len().to_u32()
+            }
+            class_ann_set_offs.push(out.len().to_u32())
+            push_u32_endian(mut out, offs.len().to_u32(), e)
+            let k: u64 = 0u64
+            while k < offs.len() {
+                push_u32_endian(mut out, offs[k], e)
+                k += 1u64
+            }
+            ann_set_count += 1u32
+        } else {
+            class_ann_set_offs.push(0u32)
+        }
+        ci_a += 1u64
+    }
+    if ann_set_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_ANNOTATION_SET_ITEM,
+            size: ann_set_count,
+            offset: ann_set_section_off,
+        })
+    }
+
+    let ann_dir_count: u32 = 0u32
+    let ann_dir_section_off: u32 = 0u32
+    ci_a = 0u64
+    while ci_a < class_ann_set_offs.len() {
+        if class_ann_set_offs[ci_a] != 0u32 {
+            align4(mut out)
+            if ann_dir_count == 0u32 {
+                ann_dir_section_off = out.len().to_u32()
+            }
+            let dir_off: u32 = out.len().to_u32()
+            push_u32_endian(mut out, class_ann_set_offs[ci_a], e)
+            push_u32_endian(mut out, 0u32, e)
+            push_u32_endian(mut out, 0u32, e)
+            push_u32_endian(mut out, 0u32, e)
+            patch_u32(mut out, class_defs_off.to_u64() + ci_a * 32u64 + 20u64, dir_off, e)
+            ann_dir_count += 1u32
+        }
+        ci_a += 1u64
+    }
+    if ann_dir_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_ANNOTATIONS_DIRECTORY_ITEM,
+            size: ann_dir_count,
+            offset: ann_dir_section_off,
+        })
+    }
+
+    // 7c. `code_item` items (4-byte aligned)
+    let code_item_count: u32 = 0u32
+    let code_section_off: u32 = 0u32
+    let direct_code_offs: Vec<Vec<u32>> = Vec.with_capacity(w.classes.len())
+    let virtual_code_offs: Vec<Vec<u32>> = Vec.with_capacity(w.classes.len())
+
+    let ci_c: u64 = 0u64
+    while ci_c < w.classes.len() {
+        let cls: ClassDefSpec = w.classes[ci_c]
+        let dm_offs: Vec<u32> = Vec.with_capacity(cls.direct_methods.len())
+        let dm_i: u64 = 0u64
+        while dm_i < cls.direct_methods.len() {
+            match cls.direct_methods[dm_i].code {
+                .Some(code) => {
+                    align4(mut out)
+                    if code_item_count == 0u32 { code_section_off = out.len().to_u32() }
+                    dm_offs.push(out.len().to_u32())
+                    emit_code_item(mut out, code, strings, type_sids, e)?
+                    code_item_count += 1u32
+                },
+                .None => dm_offs.push(0u32),
+            }
+            dm_i += 1u64
+        }
+        direct_code_offs.push(move dm_offs)
+
+        let vm_offs: Vec<u32> = Vec.with_capacity(cls.virtual_methods.len())
+        let vm_i: u64 = 0u64
+        while vm_i < cls.virtual_methods.len() {
+            match cls.virtual_methods[vm_i].code {
+                .Some(code) => {
+                    align4(mut out)
+                    if code_item_count == 0u32 { code_section_off = out.len().to_u32() }
+                    vm_offs.push(out.len().to_u32())
+                    emit_code_item(mut out, code, strings, type_sids, e)?
+                    code_item_count += 1u32
+                },
+                .None => vm_offs.push(0u32),
+            }
+            vm_i += 1u64
+        }
+        virtual_code_offs.push(move vm_offs)
+        ci_c += 1u64
+    }
+    if code_item_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_CODE_ITEM,
+            size: code_item_count,
+            offset: code_section_off,
+        })
+    }
+
+    // 7d. `string_data_item` items (1-byte aligned)
+    if strings.len() > 0u64 {
+        let sd_section_off: u32 = out.len().to_u32()
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_STRING_DATA_ITEM,
+            size: strings.len().to_u32(),
+            offset: sd_section_off,
+        })
+        let k: u64 = 0u64
+        while k < strings.len() {
+            let s_off: u32 = out.len().to_u32()
+            patch_u32(mut out, string_ids_off.to_u64() + k * 4u64, s_off, e)
+            let s: str = strings[k]
+            let utf16_len: u32 = utf16_len_of_utf8(s)
+            write_uleb128(mut out, utf16_len)
+            push_mutf8(mut out, s)
+            out.push_byte(0u8)
+            k += 1u64
+        }
+    }
+
+    // 7e. `encoded_array_item` items (static values, 1-byte aligned)
+    let ea_count: u32 = 0u32
+    let ea_section_off: u32 = 0u32
+    let ci_sv: u64 = 0u64
+    while ci_sv < w.classes.len() {
+        let cls: ClassDefSpec = w.classes[ci_sv]
+        if cls.static_values.len() > 0u64 {
+            if ea_count == 0u32 { ea_section_off = out.len().to_u32() }
+            let sv_off: u32 = out.len().to_u32()
+            write_uleb128(mut out, cls.static_values.len().to_u32())
+            let vi: u64 = 0u64
+            while vi < cls.static_values.len() {
+                let ev: EncodedValue = resolve_val_spec(cls.static_values[vi], strings, type_sids)?
+                write_encoded_value(mut out, ev)
+                vi += 1u64
+            }
+            patch_u32(mut out, class_defs_off.to_u64() + ci_sv * 32u64 + 28u64, sv_off, e)
+            ea_count += 1u32
+        }
+        ci_sv += 1u64
+    }
+    if ea_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_ENCODED_ARRAY_ITEM,
+            size: ea_count,
+            offset: ea_section_off,
+        })
+    }
+
+    // 7f. `class_data_item` items (1-byte aligned, delta-encoded sorted fields & methods)
+    let cd_count: u32 = 0u32
+    let cd_section_off: u32 = 0u32
+    let ci_d: u64 = 0u64
+    while ci_d < w.classes.len() {
+        let cls: ClassDefSpec = w.classes[ci_d]
+        let has_data: bool = cls.static_fields.len() > 0u64
+            || cls.instance_fields.len() > 0u64
+            || cls.direct_methods.len() > 0u64
+            || cls.virtual_methods.len() > 0u64
+        if has_data {
+            if cd_count == 0u32 { cd_section_off = out.len().to_u32() }
+            let cd_off: u32 = out.len().to_u32()
+            let class_tid: u16 = find_u32_sorted(type_sids, find_string_idx(strings, cls.descriptor)?)?.to_u16()
+
+            let sf_out: Vec<EncodedFieldOut> = resolve_encoded_fields(cls.static_fields, class_tid, strings, type_sids, fields)?
+            let if_out: Vec<EncodedFieldOut> = resolve_encoded_fields(cls.instance_fields, class_tid, strings, type_sids, fields)?
+            let dm_out: Vec<EncodedMethodOut> = resolve_encoded_methods(cls.direct_methods, direct_code_offs[ci_d], class_tid, strings, type_sids, protos, methods)?
+            let vm_out: Vec<EncodedMethodOut> = resolve_encoded_methods(cls.virtual_methods, virtual_code_offs[ci_d], class_tid, strings, type_sids, protos, methods)?
+
+            write_uleb128(mut out, sf_out.len().to_u32())
+            write_uleb128(mut out, if_out.len().to_u32())
+            write_uleb128(mut out, dm_out.len().to_u32())
+            write_uleb128(mut out, vm_out.len().to_u32())
+
+            emit_encoded_fields(mut out, sf_out)
+            emit_encoded_fields(mut out, if_out)
+            emit_encoded_methods(mut out, dm_out)
+            emit_encoded_methods(mut out, vm_out)
+
+            patch_u32(mut out, class_defs_off.to_u64() + ci_d * 32u64 + 24u64, cd_off, e)
+            cd_count += 1u32
+        }
+        ci_d += 1u64
+    }
+    if cd_count > 0u32 {
+        map_entries.push(MapEntryOut {
+            item_type: TYPE_CLASS_DATA_ITEM,
+            size: cd_count,
+            offset: cd_section_off,
+        })
+    }
+
+    // 7g. `map_list` (4-byte aligned, at end of `data` section)
+    align4(mut out)
+    let map_off: u32 = out.len().to_u32()
+    map_entries.push(MapEntryOut {
+        item_type: TYPE_MAP_LIST,
+        size: 1u32,
+        offset: map_off,
+    })
+    push_u32_endian(mut out, map_entries.len().to_u32(), e)
+    let mki: u64 = 0u64
+    while mki < map_entries.len() {
+        push_u16_endian(mut out, map_entries[mki].item_type, e)
+        push_u16_endian(mut out, 0u16, e)
+        push_u32_endian(mut out, map_entries[mki].size, e)
+        push_u32_endian(mut out, map_entries[mki].offset, e)
+        mki += 1u64
+    }
+    align4(mut out)
+
+    let file_size: u32 = out.len().to_u32()
+    let data_size: u32 = file_size - data_off
+
+    // 8. Patch the 112-byte DEX header.
+    patch_u32(mut out, 32u64, file_size, e)
+    patch_u32(mut out, 36u64, HEADER_SIZE, e)
+    patch_u32(mut out, 40u64, ENDIAN_CONSTANT, e)
+    patch_u32(mut out, 44u64, 0u32, e)
+    patch_u32(mut out, 48u64, 0u32, e)
+    patch_u32(mut out, 52u64, map_off, e)
+    patch_u32(mut out, 56u64, strings.len().to_u32(), e)
+    patch_u32(mut out, 60u64, string_ids_off, e)
+    patch_u32(mut out, 64u64, type_sids.len().to_u32(), e)
+    patch_u32(mut out, 68u64, type_ids_off, e)
+    patch_u32(mut out, 72u64, protos.len().to_u32(), e)
+    patch_u32(mut out, 76u64, proto_ids_off, e)
+    patch_u32(mut out, 80u64, fields.len().to_u32(), e)
+    patch_u32(mut out, 84u64, field_ids_off, e)
+    patch_u32(mut out, 88u64, methods.len().to_u32(), e)
+    patch_u32(mut out, 92u64, method_ids_off, e)
+    patch_u32(mut out, 96u64, w.classes.len().to_u32(), e)
+    patch_u32(mut out, 100u64, class_defs_off, e)
+    patch_u32(mut out, 104u64, data_size, e)
+    patch_u32(mut out, 108u64, data_off, e)
+
+    // 9. Compute SHA-1 over `out[32..]` -> patch `out[12..32]`.
+    let sig: [u8; 20] = sha1(out.view_of()[32u64..file_size.to_u64()])
+    let sig_dst: [u8] = out.slice_mut(12u64, 32u64)
+    let bi: u64 = 0u64
+    while bi < 20u64 {
+        sig_dst[bi] = sig[bi]
+        bi += 1u64
+    }
+
+    // 10. Compute Adler-32 over `out[12..]` -> patch `out[8..12]`.
+    let csum: u32 = adler32(out.view_of()[12u64..file_size.to_u64()])
+    patch_u32(mut out, 8u64, csum, e)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn emit_code_item(
+    mut out: std.bytes.Bytes,
+    code: CodeSpec,
+    strings: Vec<str>,
+    type_sids: Vec<u32>,
+    e: Endian,
+) fails { DexError } {
+    push_u16_endian(mut out, code.registers_size, e)
+    push_u16_endian(mut out, code.ins_size, e)
+    push_u16_endian(mut out, code.outs_size, e)
+    push_u16_endian(mut out, code.tries.len().to_u16(), e)
+    push_u32_endian(mut out, 0u32, e) // debug_info_off
+    push_u32_endian(mut out, code.insns.len().to_u32(), e)
+    let i: u64 = 0u64
+    while i < code.insns.len() {
+        push_u16_endian(mut out, code.insns[i], e)
+        i += 1u64
+    }
+    if code.tries.len() > 0u64 {
+        if (code.insns.len() & 1u64) != 0u64 {
+            push_u16_endian(mut out, 0u16, e)
+        }
+        // Pre-encode `encoded_catch_handler_list` to compute exact `handler_off` for each `try_item`.
+        let hlist: std.bytes.Bytes = std.bytes.Bytes.new()
+        write_uleb128(mut hlist, code.handlers.len().to_u32())
+        let h_offs: Vec<u16> = Vec.with_capacity(code.handlers.len())
+        let hi: u64 = 0u64
+        while hi < code.handlers.len() {
+            let h: CatchHandlerSpec = code.handlers[hi]
+            if h.typed_descriptors.len() != h.typed_addrs.len() {
+                fail .InvalidWriterInput
+            }
+            h_offs.push(hlist.len().to_u16())
+            let typed_len: i32 = h.typed_descriptors.len().to_i32()
+            let signed_sz: i32 = if h.catch_all_addr.is_some() { -typed_len } else { typed_len }
+            write_sleb128(mut hlist, signed_sz)
+            let ti: u64 = 0u64
+            while ti < h.typed_descriptors.len() {
+                let tid: u32 = find_u32_sorted(type_sids, find_string_idx(strings, h.typed_descriptors[ti])?)?
+                write_uleb128(mut hlist, tid)
+                write_uleb128(mut hlist, h.typed_addrs[ti])
+                ti += 1u64
+            }
+            if h.catch_all_addr is .Some(all_pc) {
+                write_uleb128(mut hlist, all_pc)
+            }
+            hi += 1u64
+        }
+
+        let ti: u64 = 0u64
+        while ti < code.tries.len() {
+            let tr: TrySpec = code.tries[ti]
+            if tr.handler_index.to_u64() >= h_offs.len() {
+                fail .InvalidWriterInput
+            }
+            push_u32_endian(mut out, tr.start_addr, e)
+            push_u16_endian(mut out, tr.insn_count, e)
+            push_u16_endian(mut out, h_offs[tr.handler_index.to_u64()], e)
+            ti += 1u64
+        }
+        out.push_bytes(hlist.view_of())
+    }
+}
+
+priv fn resolve_encoded_fields(
+    specs: Vec<FieldDefSpec>,
+    class_tid: u16,
+    strings: Vec<str>,
+    type_sids: Vec<u32>,
+    fields: Vec<ResolvedField>,
+) -> Vec<EncodedFieldOut> fails { DexError } {
+    let out: Vec<EncodedFieldOut> = Vec.with_capacity(specs.len())
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let f: FieldDefSpec = specs[i]
+        let t_tid: u16 = find_u32_sorted(type_sids, find_string_idx(strings, f.type_descriptor)?)?.to_u16()
+        let n_sid: u32 = find_string_idx(strings, f.name)?
+        let fidx: u32 = find_field_idx(fields, ResolvedField { class_idx: class_tid, type_idx: t_tid, name_idx: n_sid })?
+        out.push(EncodedFieldOut { field_idx: fidx, access_flags: f.access_flags })
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a.field_idx < b.field_idx { .Less } else if a.field_idx > b.field_idx { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn resolve_encoded_methods(
+    specs: Vec<MethodDefSpec>,
+    code_offs: Vec<u32>,
+    class_tid: u16,
+    strings: Vec<str>,
+    type_sids: Vec<u32>,
+    protos: Vec<ResolvedProto>,
+    methods: Vec<ResolvedMethod>,
+) -> Vec<EncodedMethodOut> fails { DexError } {
+    let out: Vec<EncodedMethodOut> = Vec.with_capacity(specs.len())
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let m: MethodDefSpec = specs[i]
+        let n_sid: u32 = find_string_idx(strings, m.name)?
+        let ret_tid: u32 = find_u32_sorted(type_sids, find_string_idx(strings, m.return_type)?)?
+        let ptids: Vec<u16> = Vec.with_capacity(m.param_types.len())
+        let k: u64 = 0u64
+        while k < m.param_types.len() {
+            ptids.push(find_u32_sorted(type_sids, find_string_idx(strings, m.param_types[k])?)?.to_u16())
+            k += 1u64
+        }
+        let pidx: u16 = find_proto_idx(protos, ResolvedProto {
+            shorty_idx: 0u32,
+            return_type_idx: ret_tid,
+            param_type_ids: move ptids,
+        })?
+        let midx: u32 = find_method_idx(methods, ResolvedMethod {
+            class_idx: class_tid,
+            proto_idx: pidx,
+            name_idx: n_sid,
+        })?
+        out.push(EncodedMethodOut { method_idx: midx, access_flags: m.access_flags, code_off: code_offs[i] })
+        i += 1u64
+    }
+    out.sort_by { a, b =>
+        if a.method_idx < b.method_idx { .Less } else if a.method_idx > b.method_idx { .Greater } else { .Equal }
+    }
+    out
+}
+
+priv fn emit_encoded_fields(mut out: std.bytes.Bytes, items: Vec<EncodedFieldOut>) {
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < items.len() {
+        let cur: EncodedFieldOut = items[i]
+        write_uleb128(mut out, cur.field_idx - prev)
+        write_uleb128(mut out, cur.access_flags)
+        prev = cur.field_idx
+        i += 1u64
+    }
+}
+
+priv fn emit_encoded_methods(mut out: std.bytes.Bytes, items: Vec<EncodedMethodOut>) {
+    let prev: u32 = 0u32
+    let i: u64 = 0u64
+    while i < items.len() {
+        let cur: EncodedMethodOut = items[i]
+        write_uleb128(mut out, cur.method_idx - prev)
+        write_uleb128(mut out, cur.access_flags)
+        write_uleb128(mut out, cur.code_off)
+        prev = cur.method_idx
+        i += 1u64
+    }
+}

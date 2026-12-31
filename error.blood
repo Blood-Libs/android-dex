@@ -1,0 +1,310 @@
+/// Core error types, constants, access flags, endianness helpers, and zero-copy byte ranges
+/// for Android Dalvik Executable (`.dex` v035–v041) files.
+namespace android_dex
+
+/// Sentinel index (`0xFFFFFFFF`) indicating an absent `string_ids` or `type_ids` reference.
+pub const NO_INDEX: u32 = 0xFFFF_FFFFu32
+
+/// Required DEX header size in bytes (`0x70` = `112`).
+pub const HEADER_SIZE: u32 = 0x70u32
+
+/// Standard little-endian `endian_tag` value (`0x12345678`, bytes `78 56 34 12`).
+pub const ENDIAN_CONSTANT: u32 = 0x1234_5678u32
+
+/// Byte-swapped (big-endian) `endian_tag` value when read as little-endian (`0x78563412`, bytes `12 34 56 78`).
+pub const REVERSE_ENDIAN_CONSTANT: u32 = 0x7856_3412u32
+
+/// Maximum nesting depth permitted for recursive `encoded_value` (`VALUE_ARRAY` / `VALUE_ANNOTATION`).
+pub const MAX_DEPTH: u32 = 32u32
+
+/// Maximum `type_ids` / `proto_ids` count allowed by the DEX format (`65535`).
+pub const MAX_U16_TABLE_SIZE: u32 = 65535u32
+
+// ---------------------------------------------------------------------------
+// DEX Access Flags (Classes, Fields, Methods)
+// ---------------------------------------------------------------------------
+
+pub const ACC_PUBLIC: u32 = 0x0000_0001u32
+pub const ACC_PRIVATE: u32 = 0x0000_0002u32
+pub const ACC_PROTECTED: u32 = 0x0000_0004u32
+pub const ACC_STATIC: u32 = 0x0000_0008u32
+pub const ACC_FINAL: u32 = 0x0000_0010u32
+pub const ACC_SYNCHRONIZED: u32 = 0x0000_0020u32
+pub const ACC_VOLATILE: u32 = 0x0000_0040u32
+pub const ACC_BRIDGE: u32 = 0x0000_0040u32
+pub const ACC_TRANSIENT: u32 = 0x0000_0080u32
+pub const ACC_VARARGS: u32 = 0x0000_0080u32
+pub const ACC_NATIVE: u32 = 0x0000_0100u32
+pub const ACC_INTERFACE: u32 = 0x0000_0200u32
+pub const ACC_ABSTRACT: u32 = 0x0000_0400u32
+pub const ACC_STRICT: u32 = 0x0000_0800u32
+pub const ACC_SYNTHETIC: u32 = 0x0000_1000u32
+pub const ACC_ANNOTATION: u32 = 0x0000_2000u32
+pub const ACC_ENUM: u32 = 0x0000_4000u32
+pub const ACC_CONSTRUCTOR: u32 = 0x0001_0000u32
+pub const ACC_DECLARED_SYNCHRONIZED: u32 = 0x0002_0000u32
+
+/// Valid bitmask for `class_def_item.access_flags`.
+pub const CLASS_ACCESS_FLAGS_MASK: u32 = ACC_PUBLIC
+    | ACC_PRIVATE
+    | ACC_PROTECTED
+    | ACC_STATIC
+    | ACC_FINAL
+    | ACC_INTERFACE
+    | ACC_ABSTRACT
+    | ACC_SYNTHETIC
+    | ACC_ANNOTATION
+    | ACC_ENUM
+
+/// Valid bitmask for `encoded_field.access_flags`.
+pub const FIELD_ACCESS_FLAGS_MASK: u32 = ACC_PUBLIC
+    | ACC_PRIVATE
+    | ACC_PROTECTED
+    | ACC_STATIC
+    | ACC_FINAL
+    | ACC_VOLATILE
+    | ACC_TRANSIENT
+    | ACC_SYNTHETIC
+    | ACC_ENUM
+
+/// Valid bitmask for `encoded_method.access_flags`.
+pub const METHOD_ACCESS_FLAGS_MASK: u32 = ACC_PUBLIC
+    | ACC_PRIVATE
+    | ACC_PROTECTED
+    | ACC_STATIC
+    | ACC_FINAL
+    | ACC_SYNCHRONIZED
+    | ACC_BRIDGE
+    | ACC_VARARGS
+    | ACC_NATIVE
+    | ACC_ABSTRACT
+    | ACC_STRICT
+    | ACC_SYNTHETIC
+    | ACC_CONSTRUCTOR
+    | ACC_DECLARED_SYNCHRONIZED
+
+/// Bitmask wrapper for DEX class, field, and method access flags.
+@derive(Copy, Eq, Show)
+pub struct AccessFlags {
+    pub bits: u32
+}
+
+@inline(always)
+pub fn AccessFlags.new(bits: u32) -> AccessFlags {
+    AccessFlags { bits }
+}
+
+@inline(always)
+pub fn AccessFlags.raw(f: AccessFlags) -> u32 {
+    f.bits
+}
+
+@inline(always)
+pub fn AccessFlags.is_empty(f: AccessFlags) -> bool {
+    f.bits == 0u32
+}
+
+@inline(always)
+pub fn AccessFlags.contains(f: AccessFlags, mask: u32) -> bool {
+    (f.bits & mask) == mask
+}
+
+@inline(always)
+pub fn AccessFlags.is_public(f: AccessFlags) -> bool { (f.bits & ACC_PUBLIC) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_private(f: AccessFlags) -> bool { (f.bits & ACC_PRIVATE) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_protected(f: AccessFlags) -> bool { (f.bits & ACC_PROTECTED) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_static(f: AccessFlags) -> bool { (f.bits & ACC_STATIC) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_final(f: AccessFlags) -> bool { (f.bits & ACC_FINAL) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_synchronized(f: AccessFlags) -> bool { (f.bits & ACC_SYNCHRONIZED) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_volatile(f: AccessFlags) -> bool { (f.bits & ACC_VOLATILE) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_bridge(f: AccessFlags) -> bool { (f.bits & ACC_BRIDGE) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_transient(f: AccessFlags) -> bool { (f.bits & ACC_TRANSIENT) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_varargs(f: AccessFlags) -> bool { (f.bits & ACC_VARARGS) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_native(f: AccessFlags) -> bool { (f.bits & ACC_NATIVE) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_interface(f: AccessFlags) -> bool { (f.bits & ACC_INTERFACE) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_abstract(f: AccessFlags) -> bool { (f.bits & ACC_ABSTRACT) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_strict(f: AccessFlags) -> bool { (f.bits & ACC_STRICT) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_synthetic(f: AccessFlags) -> bool { (f.bits & ACC_SYNTHETIC) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_annotation(f: AccessFlags) -> bool { (f.bits & ACC_ANNOTATION) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_enum(f: AccessFlags) -> bool { (f.bits & ACC_ENUM) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_constructor(f: AccessFlags) -> bool { (f.bits & ACC_CONSTRUCTOR) != 0u32 }
+@inline(always)
+pub fn AccessFlags.is_declared_synchronized(f: AccessFlags) -> bool { (f.bits & ACC_DECLARED_SYNCHRONIZED) != 0u32 }
+
+/// Byte order of multi-byte integers inside a `.dex` file.
+@derive(Copy, Eq, Show)
+pub enum Endian {
+    Little,
+    Big,
+}
+
+/// Identifies which DEX section or table triggered a bounds or index error.
+@derive(Copy, Eq, Show)
+pub enum SectionKind {
+    Header,
+    Link,
+    MapList,
+    StringIds,
+    TypeIds,
+    ProtoIds,
+    FieldIds,
+    MethodIds,
+    ClassDefs,
+    Data,
+    TypeList,
+    ClassData,
+    CodeItem,
+    StringData,
+    Annotations,
+    EncodedArray,
+    DebugInfo,
+    MethodHandles,
+}
+
+/// Allocation-free structured error type returned by all `android_dex` codecs and builders.
+@derive(Copy, Eq, Show)
+pub enum DexError {
+    Truncated { offset: u64, needed: u64, available: u64 },
+    InvalidMagic,
+    UnsupportedVersion { v0: u8, v1: u8, v2: u8 },
+    InvalidHeaderSize { found: u32 },
+    InvalidEndianTag { tag: u32 },
+    InvalidFileSize { declared: u32, actual: u64 },
+    ChecksumMismatch { expected: u32, computed: u32 },
+    SignatureMismatch,
+    InvalidSectionBounds { section: SectionKind, offset: u32, size: u32 },
+    OffsetOutOfDataSection { offset: u32 },
+    InvalidMapItemType { code: u16 },
+    InvalidIndex { section: SectionKind, index: u32, count: u32 },
+    InvalidLeb128 { offset: u64 },
+    Leb128Overflow { offset: u64 },
+    InvalidMutf8 { offset: u64 },
+    MissingStringTerminator { offset: u64 },
+    BufferTooSmall { needed: u64, available: u64 },
+    InvalidEncodedValue { tag: u8, arg: u8 },
+    InvalidVisibility { value: u8 },
+    InvalidMethodHandleType { code: u16 },
+    InvalidCatchHandlerOffset { offset: u16 },
+    InvalidInstruction { pc: u32, opcode: u8 },
+    MaxDepthExceeded { depth: u32 },
+    InvalidWriterInput,
+    TableOverflow { section: SectionKind },
+}
+
+/// Half-open byte range `[start, end)` inside a `.dex` buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0u64 }
+}
+
+@inline(always)
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.end <= r.start
+}
+
+@inline(always)
+pub fn ByteRange.slice(r: ByteRange, data: [u8]) -> [u8] fails { DexError } {
+    if r.start > r.end || r.end > data.len() {
+        fail .Truncated { offset: r.start, needed: r.len(), available: data.len() }
+    }
+    data[r.start..r.end]
+}
+
+// ---------------------------------------------------------------------------
+// Endian-aware zero-alloc primitive readers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn read_u16_at(data: [u8], offset: u64, endian: Endian) -> u16 fails { DexError } {
+    if offset > data.len() || data.len() - offset < 2u64 {
+        let avail: u64 = if offset <= data.len() { data.len() - offset } else { 0u64 }
+        fail .Truncated { offset, needed: 2u64, available: avail }
+    }
+    match endian {
+        .Little => std.bytes.load_u16_le(data, offset),
+        .Big => std.bytes.load_u16_be(data, offset),
+    }
+}
+
+@inline(always)
+pub fn read_u32_at(data: [u8], offset: u64, endian: Endian) -> u32 fails { DexError } {
+    if offset > data.len() || data.len() - offset < 4u64 {
+        let avail: u64 = if offset <= data.len() { data.len() - offset } else { 0u64 }
+        fail .Truncated { offset, needed: 4u64, available: avail }
+    }
+    match endian {
+        .Little => std.bytes.load_u32_le(data, offset),
+        .Big => std.bytes.load_u32_be(data, offset),
+    }
+}
+
+@inline(always)
+pub fn read_u64_at(data: [u8], offset: u64, endian: Endian) -> u64 fails { DexError } {
+    if offset > data.len() || data.len() - offset < 8u64 {
+        let avail: u64 = if offset <= data.len() { data.len() - offset } else { 0u64 }
+        fail .Truncated { offset, needed: 8u64, available: avail }
+    }
+    match endian {
+        .Little => std.bytes.load_u64_le(data, offset),
+        .Big => std.bytes.load_u64_be(data, offset),
+    }
+}
+
+/// Fast unchecked-after-bounds-check `u16` load (caller guarantees `offset + 2 <= data.len()`).
+@inline(always)
+pub fn load_u16_endian(data: [u8], offset: u64, endian: Endian) -> u16 {
+    match endian {
+        .Little => std.bytes.load_u16_le(data, offset),
+        .Big => std.bytes.load_u16_be(data, offset),
+    }
+}
+
+/// Fast unchecked-after-bounds-check `u32` load (caller guarantees `offset + 4 <= data.len()`).
+@inline(always)
+pub fn load_u32_endian(data: [u8], offset: u64, endian: Endian) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(data, offset),
+        .Big => std.bytes.load_u32_be(data, offset),
+    }
+}
+
+/// Append a `u16` in the given `Endian` byte order.
+@inline(always)
+pub fn push_u16_endian(mut out: std.bytes.Bytes, v: u16, endian: Endian) {
+    match endian {
+        .Little => out.push_u16_le(v),
+        .Big => out.push_u16_be(v),
+    }
+}
+
+/// Append a `u32` in the given `Endian` byte order.
+@inline(always)
+pub fn push_u32_endian(mut out: std.bytes.Bytes, v: u32, endian: Endian) {
+    match endian {
+        .Little => out.push_u32_le(v),
+        .Big => out.push_u32_be(v),
+    }
+}

@@ -1,0 +1,1109 @@
+/// Zero-allocation DEX `code_item` view (`CodeItemView`), `TryItemIter`, `CatchHandlerIter`,
+/// full Dalvik bytecode decoder (`DalvikInsnIter`, formats `10x`..`51l` + switch/array payloads),
+/// opcode table (`0x00..=0xFF`), and `debug_info_item` streaming decoder.
+namespace android_dex
+
+// ---------------------------------------------------------------------------
+// 1. CodeItemView, TryItemIter, CatchHandlerIter
+// ---------------------------------------------------------------------------
+
+/// Single 8-byte `try_item` inside a `code_item`.
+@derive(Copy, Eq, Show)
+pub struct TryItem {
+    /// Start address in 16-bit code units.
+    pub start_addr: u32
+    /// Number of 16-bit code units covered by this try block.
+    pub insn_count: u16
+    /// Byte offset from start of `encoded_catch_handler_list` to the matching handler.
+    pub handler_off: u16
+}
+
+/// Zero-allocation iterator over `try_item` entries of a `CodeItemView`.
+@derive(Copy)
+pub struct TryItemIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv pos: u64
+    priv remaining: u16
+}
+
+@inline(always)
+pub fn TryItemIter.remaining(it: TryItemIter) -> u16 {
+    it.remaining
+}
+
+@inline(always)
+pub fn TryItemIter.next(mut it: TryItemIter) -> Option<TryItem> {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let p: u64 = it.pos
+    let item: TryItem = TryItem {
+        start_addr: load_u32_endian(it.data, p, it.endian),
+        insn_count: load_u16_endian(it.data, p + 4u64, it.endian),
+        handler_off: load_u16_endian(it.data, p + 6u64, it.endian),
+    }
+    it.pos = p + 8u64
+    it.remaining -= 1u16
+    .Some(item)
+}
+
+/// Single catch target inside an `encoded_catch_handler`.
+@derive(Copy, Eq, Show)
+pub struct CatchHandler {
+    /// `.Some(type_idx)` for a typed catch, or `.None` for the trailing catch-all handler.
+    pub type_idx: Option<u32>
+    /// Bytecode address (in 16-bit code units) of the handler entry point.
+    pub addr: u32
+}
+
+/// Zero-allocation iterator over the catch clauses of one `encoded_catch_handler`.
+@derive(Copy)
+pub struct CatchHandlerIter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining_typed: u32
+    priv has_catch_all: bool
+}
+
+/// Remaining catch handlers (typed + optional catch-all) in this handler list.
+@inline(always)
+pub fn CatchHandlerIter.remaining(it: CatchHandlerIter) -> u32 {
+    it.remaining_typed + (if it.has_catch_all { 1u32 } else { 0u32 })
+}
+
+@inline(always)
+pub fn CatchHandlerIter.next(mut it: CatchHandlerIter) -> Option<CatchHandler> fails { DexError } {
+    if it.remaining_typed > 0u32 {
+        let tid: LebU32 = read_uleb128(it.data, it.pos)?
+        let addr: LebU32 = read_uleb128(it.data, tid.next)?
+        it.pos = addr.next
+        it.remaining_typed -= 1u32
+        return .Some(CatchHandler { type_idx: .Some(tid.value), addr: addr.value })
+    }
+    if it.has_catch_all {
+        let addr: LebU32 = read_uleb128(it.data, it.pos)?
+        it.pos = addr.next
+        it.has_catch_all = false
+        return .Some(CatchHandler { type_idx: .None, addr: addr.value })
+    }
+    .None
+}
+
+/// Zero-allocation `@derive(Copy)` view over a DEX `code_item`.
+@derive(Copy)
+pub struct CodeItemView {
+    priv data: [u8]
+    priv endian: Endian
+    pub registers_size: u16
+    pub ins_size: u16
+    pub outs_size: u16
+    pub tries_size: u16
+    pub debug_info_off: u32
+    pub insns_size: u32
+    priv insns_off: u64
+    priv tries_off: u64
+    priv handlers_off: u64
+}
+
+/// Parse a `code_item` at `code_off` inside `dex` (zero heap allocations).
+pub fn CodeItemView.parse(dex: DexView, code_off: u32) -> CodeItemView fails { DexError } {
+    dex.check_data_offset(code_off)?
+    let data: [u8] = dex.bytes()
+    let e: Endian = dex.endian()
+    let off: u64 = code_off.to_u64()
+    if off > data.len() || data.len() - off < 16u64 {
+        fail .Truncated { offset: off, needed: 16u64, available: if off <= data.len() { data.len() - off } else { 0u64 } }
+    }
+    let registers_size: u16 = load_u16_endian(data, off, e)
+    let ins_size: u16 = load_u16_endian(data, off + 2u64, e)
+    let outs_size: u16 = load_u16_endian(data, off + 4u64, e)
+    let tries_size: u16 = load_u16_endian(data, off + 6u64, e)
+    let debug_info_off: u32 = load_u32_endian(data, off + 8u64, e)
+    let insns_size: u32 = load_u32_endian(data, off + 12u64, e)
+
+    let insns_off: u64 = off + 16u64
+    let insns_bytes: u64 = insns_size.to_u64() * 2u64
+    if insns_bytes > data.len() - insns_off {
+        fail .InvalidSectionBounds { section: .CodeItem, offset: code_off, size: insns_size }
+    }
+
+    let after_insns: u64 = insns_off + insns_bytes
+    let tries_off: u64 = if tries_size > 0u16 && (insns_size & 1u32) != 0u32 {
+        after_insns + 2u64
+    } else {
+        after_insns
+    }
+    let tries_bytes: u64 = tries_size.to_u64() * 8u64
+    if tries_size > 0u16 {
+        if tries_off > data.len() || tries_bytes > data.len() - tries_off {
+            fail .InvalidSectionBounds { section: .CodeItem, offset: code_off, size: tries_size.to_u32() }
+        }
+    }
+    let handlers_off: u64 = tries_off + tries_bytes
+
+    CodeItemView {
+        data,
+        endian: e,
+        registers_size,
+        ins_size,
+        outs_size,
+        tries_size,
+        debug_info_off,
+        insns_size,
+        insns_off,
+        tries_off,
+        handlers_off,
+    }
+}
+
+/// Convenience method on `DexView`: parse `code_off`, returning `.None` when `code_off == 0`.
+pub fn DexView.code_item(dex: DexView, code_off: u32) -> Option<CodeItemView> fails { DexError } {
+    if code_off == 0u32 {
+        return .None
+    }
+    .Some(CodeItemView.parse(dex, code_off)?)
+}
+
+/// Raw byte slice covering all `insns_size` 16-bit code units.
+@inline(always)
+pub fn CodeItemView.insns_raw(c: CodeItemView) -> [u8] {
+    c.data[c.insns_off..c.insns_off + c.insns_size.to_u64() * 2u64]
+}
+
+/// Read the `idx`-th 16-bit code unit of `insns` (bounds checked, endian-aware).
+@inline(always)
+pub fn CodeItemView.insn_unit(c: CodeItemView, idx: u32) -> u16 fails { DexError } {
+    if idx >= c.insns_size {
+        fail .InvalidIndex { section: .CodeItem, index: idx, count: c.insns_size }
+    }
+    load_u16_endian(c.data, c.insns_off + idx.to_u64() * 2u64, c.endian)
+}
+
+/// Zero-alloc iterator over the `try_item` table.
+@inline(always)
+pub fn CodeItemView.tries(c: CodeItemView) -> TryItemIter {
+    TryItemIter {
+        data: c.data,
+        endian: c.endian,
+        pos: c.tries_off,
+        remaining: c.tries_size,
+    }
+}
+
+/// Open a zero-alloc `CatchHandlerIter` for a `try_item.handler_off`.
+pub fn CodeItemView.catch_handlers_for(c: CodeItemView, handler_off: u16) -> CatchHandlerIter fails { DexError } {
+    if c.tries_size == 0u16 {
+        fail .InvalidCatchHandlerOffset { offset: handler_off }
+    }
+    let off: u64 = c.handlers_off + handler_off.to_u64()
+    if off >= c.data.len() {
+        fail .InvalidCatchHandlerOffset { offset: handler_off }
+    }
+    let sz: LebI32 = read_sleb128(c.data, off)?
+    let (typed, catch_all): (u32, bool) = if sz.value <= 0i32 {
+        // Avoid overflow on i32::MIN via wrapping negation in u32 space.
+        let neg_u32: u32 = if sz.value == -2147483648i32 {
+            fail .InvalidCatchHandlerOffset { offset: handler_off }
+        } else {
+            (-sz.value).to_u32()
+        }
+        (neg_u32, true)
+    } else {
+        (sz.value.to_u32(), false)
+    }
+    CatchHandlerIter {
+        data: c.data,
+        pos: sz.next,
+        remaining_typed: typed,
+        has_catch_all: catch_all,
+    }
+}
+
+/// Zero-alloc Dalvik instruction iterator over this `code_item`'s bytecode stream.
+@inline(always)
+pub fn CodeItemView.instructions(c: CodeItemView) -> DalvikInsnIter {
+    DalvikInsnIter {
+        data: c.data,
+        endian: c.endian,
+        insns_off: c.insns_off,
+        insns_size: c.insns_size,
+        pc: 0u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dalvik Bytecode Decoder (Formats 10x..51l + Payloads)
+// ---------------------------------------------------------------------------
+
+/// Official Android Dalvik instruction format identifier.
+@derive(Copy, Eq, Show)
+pub enum InsnFormat {
+    F10x,
+    F12x,
+    F11n,
+    F11x,
+    F10t,
+    F20t,
+    F22x,
+    F21t,
+    F21s,
+    F21h,
+    F21c,
+    F23x,
+    F22b,
+    F22t,
+    F22s,
+    F22c,
+    F30t,
+    F32x,
+    F31i,
+    F31t,
+    F31c,
+    F35c,
+    F3rc,
+    F45cc,
+    F4rcc,
+    F51l,
+    PackedSwitchPayload,
+    SparseSwitchPayload,
+    FillArrayDataPayload,
+    Unused,
+}
+
+/// Decoded Dalvik instruction (zero heap allocations, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct DalvikInsn {
+    /// Instruction address in 16-bit code units relative to method start.
+    pub pc: u32
+    /// Instruction width in 16-bit code units (`1..=5`, or variable for switch/array payloads).
+    pub width: u32
+    /// Low-byte Dalvik opcode (`0x00..=0xFF`).
+    pub opcode: u8
+    /// Decoded Dalvik instruction format.
+    pub format: InsnFormat
+    /// Number of register operands (`0..=5` for explicit regs, or `AA` count for `3rc`/`4rcc`).
+    pub reg_count: u8
+    /// Register operands (`r0..r4`; for range formats `r0` is the starting register `CCCC`).
+    pub r0: u16
+    pub r1: u16
+    pub r2: u16
+    pub r3: u16
+    pub r4: u16
+    /// Signed literal, branch offset (in code units), or payload element count.
+    pub imm: i64
+    /// Reference index (string/type/field/method/callsite/method_handle) or payload width.
+    pub ref_idx: u32
+    /// Secondary prototype index for `45cc` / `4rcc` (`invoke-polymorphic`).
+    pub proto_idx: u16
+}
+
+/// Determine the `InsnFormat` for any Dalvik opcode byte (`0x00..=0xFF`).
+pub fn opcode_format(op: u8) -> InsnFormat {
+    if op == 0x00u8 || op == 0x0Eu8 {
+        return .F10x
+    }
+    if op == 0x01u8 || op == 0x04u8 || op == 0x07u8 || op == 0x21u8
+        || (op >= 0x7Bu8 && op <= 0x8Fu8)
+        || (op >= 0xB0u8 && op <= 0xCFu8)
+    {
+        return .F12x
+    }
+    if op == 0x02u8 || op == 0x05u8 || op == 0x08u8 { return .F22x }
+    if op == 0x03u8 || op == 0x06u8 || op == 0x09u8 { return .F32x }
+    if (op >= 0x0Au8 && op <= 0x0Du8) || (op >= 0x0Fu8 && op <= 0x11u8)
+        || op == 0x1Du8 || op == 0x1Eu8 || op == 0x27u8
+    {
+        return .F11x
+    }
+    if op == 0x12u8 { return .F11n }
+    if op == 0x13u8 || op == 0x16u8 { return .F21s }
+    if op == 0x14u8 || op == 0x17u8 { return .F31i }
+    if op == 0x15u8 || op == 0x19u8 { return .F21h }
+    if op == 0x18u8 { return .F51l }
+    if op == 0x1Au8 || op == 0x1Cu8 || op == 0x1Fu8 || op == 0x22u8
+        || (op >= 0x60u8 && op <= 0x6Du8)
+        || op == 0xFEu8 || op == 0xFFu8
+    {
+        return .F21c
+    }
+    if op == 0x1Bu8 { return .F31c }
+    if op == 0x20u8 || op == 0x23u8 || (op >= 0x52u8 && op <= 0x5Fu8) { return .F22c }
+    if op == 0x24u8 || (op >= 0x6Eu8 && op <= 0x72u8) || op == 0xFCu8 { return .F35c }
+    if op == 0x25u8 || (op >= 0x74u8 && op <= 0x78u8) || op == 0xFDu8 { return .F3rc }
+    if op == 0x26u8 || op == 0x2Bu8 || op == 0x2Cu8 { return .F31t }
+    if op == 0x28u8 { return .F10t }
+    if op == 0x29u8 { return .F20t }
+    if op == 0x2Au8 { return .F30t }
+    if (op >= 0x2Du8 && op <= 0x31u8) || (op >= 0x44u8 && op <= 0x51u8)
+        || (op >= 0x90u8 && op <= 0xAFu8)
+    {
+        return .F23x
+    }
+    if op >= 0x32u8 && op <= 0x37u8 { return .F22t }
+    if op >= 0x38u8 && op <= 0x3Du8 { return .F21t }
+    if op >= 0xD0u8 && op <= 0xD7u8 { return .F22s }
+    if op >= 0xD8u8 && op <= 0xE2u8 { return .F22b }
+    if op == 0xFAu8 { return .F45cc }
+    if op == 0xFBu8 { return .F4rcc }
+    .Unused
+}
+
+/// Official Dalvik mnemonic name for opcode `0x00..=0xFF`.
+pub fn opcode_name(op: u8) -> str {
+    match op {
+        0x00u8 => "nop",
+        0x01u8 => "move",
+        0x02u8 => "move/from16",
+        0x03u8 => "move/16",
+        0x04u8 => "move-wide",
+        0x05u8 => "move-wide/from16",
+        0x06u8 => "move-wide/16",
+        0x07u8 => "move-object",
+        0x08u8 => "move-object/from16",
+        0x09u8 => "move-object/16",
+        0x0Au8 => "move-result",
+        0x0Bu8 => "move-result-wide",
+        0x0Cu8 => "move-result-object",
+        0x0Du8 => "move-exception",
+        0x0Eu8 => "return-void",
+        0x0Fu8 => "return",
+        0x10u8 => "return-wide",
+        0x11u8 => "return-object",
+        0x12u8 => "const/4",
+        0x13u8 => "const/16",
+        0x14u8 => "const",
+        0x15u8 => "const/high16",
+        0x16u8 => "const-wide/16",
+        0x17u8 => "const-wide/32",
+        0x18u8 => "const-wide",
+        0x19u8 => "const-wide/high16",
+        0x1Au8 => "const-string",
+        0x1Bu8 => "const-string/jumbo",
+        0x1Cu8 => "const-class",
+        0x1Du8 => "monitor-enter",
+        0x1Eu8 => "monitor-exit",
+        0x1Fu8 => "check-cast",
+        0x20u8 => "instance-of",
+        0x21u8 => "array-length",
+        0x22u8 => "new-instance",
+        0x23u8 => "new-array",
+        0x24u8 => "filled-new-array",
+        0x25u8 => "filled-new-array/range",
+        0x26u8 => "fill-array-data",
+        0x27u8 => "throw",
+        0x28u8 => "goto",
+        0x29u8 => "goto/16",
+        0x2Au8 => "goto/32",
+        0x2Bu8 => "packed-switch",
+        0x2Cu8 => "sparse-switch",
+        0x2Du8 => "cmpl-float",
+        0x2Eu8 => "cmpg-float",
+        0x2Fu8 => "cmpl-double",
+        0x30u8 => "cmpg-double",
+        0x31u8 => "cmp-long",
+        0x32u8 => "if-eq",
+        0x33u8 => "if-ne",
+        0x34u8 => "if-lt",
+        0x35u8 => "if-ge",
+        0x36u8 => "if-gt",
+        0x37u8 => "if-le",
+        0x38u8 => "if-eqz",
+        0x39u8 => "if-nez",
+        0x3Au8 => "if-ltz",
+        0x3Bu8 => "if-gez",
+        0x3Cu8 => "if-gtz",
+        0x3Du8 => "if-lez",
+        0x44u8 => "aget",
+        0x45u8 => "aget-wide",
+        0x46u8 => "aget-object",
+        0x47u8 => "aget-boolean",
+        0x48u8 => "aget-byte",
+        0x49u8 => "aget-char",
+        0x4Au8 => "aget-short",
+        0x4Bu8 => "aput",
+        0x4Cu8 => "aput-wide",
+        0x4Du8 => "aput-object",
+        0x4Eu8 => "aput-boolean",
+        0x4Fu8 => "aput-byte",
+        0x50u8 => "aput-char",
+        0x51u8 => "aput-short",
+        0x52u8 => "iget",
+        0x53u8 => "iget-wide",
+        0x54u8 => "iget-object",
+        0x55u8 => "iget-boolean",
+        0x56u8 => "iget-byte",
+        0x57u8 => "iget-char",
+        0x58u8 => "iget-short",
+        0x59u8 => "iput",
+        0x5Au8 => "iput-wide",
+        0x5Bu8 => "iput-object",
+        0x5Cu8 => "iput-boolean",
+        0x5Du8 => "iput-byte",
+        0x5Eu8 => "iput-char",
+        0x5Fu8 => "iput-short",
+        0x60u8 => "sget",
+        0x61u8 => "sget-wide",
+        0x62u8 => "sget-object",
+        0x63u8 => "sget-boolean",
+        0x64u8 => "sget-byte",
+        0x65u8 => "sget-char",
+        0x66u8 => "sget-short",
+        0x67u8 => "sput",
+        0x68u8 => "sput-wide",
+        0x69u8 => "sput-object",
+        0x6Au8 => "sput-boolean",
+        0x6Bu8 => "sput-byte",
+        0x6Cu8 => "sput-char",
+        0x6Du8 => "sput-short",
+        0x6Eu8 => "invoke-virtual",
+        0x6Fu8 => "invoke-super",
+        0x70u8 => "invoke-direct",
+        0x71u8 => "invoke-static",
+        0x72u8 => "invoke-interface",
+        0x74u8 => "invoke-virtual/range",
+        0x75u8 => "invoke-super/range",
+        0x76u8 => "invoke-direct/range",
+        0x77u8 => "invoke-static/range",
+        0x78u8 => "invoke-interface/range",
+        0x7Bu8 => "neg-int",
+        0x7Cu8 => "not-int",
+        0x7Du8 => "neg-long",
+        0x7Eu8 => "not-long",
+        0x7Fu8 => "neg-float",
+        0x80u8 => "neg-double",
+        0x81u8 => "int-to-long",
+        0x82u8 => "int-to-float",
+        0x83u8 => "int-to-double",
+        0x84u8 => "long-to-int",
+        0x85u8 => "long-to-float",
+        0x86u8 => "long-to-double",
+        0x87u8 => "float-to-int",
+        0x88u8 => "float-to-long",
+        0x89u8 => "float-to-double",
+        0x8Au8 => "double-to-int",
+        0x8Bu8 => "double-to-long",
+        0x8Cu8 => "double-to-float",
+        0x8Du8 => "int-to-byte",
+        0x8Eu8 => "int-to-char",
+        0x8Fu8 => "int-to-short",
+        0x90u8 => "add-int",
+        0x91u8 => "sub-int",
+        0x92u8 => "mul-int",
+        0x93u8 => "div-int",
+        0x94u8 => "rem-int",
+        0x95u8 => "and-int",
+        0x96u8 => "or-int",
+        0x97u8 => "xor-int",
+        0x98u8 => "shl-int",
+        0x99u8 => "shr-int",
+        0x9Au8 => "ushr-int",
+        0x9Bu8 => "add-long",
+        0x9Cu8 => "sub-long",
+        0x9Du8 => "mul-long",
+        0x9Eu8 => "div-long",
+        0x9Fu8 => "rem-long",
+        0xA0u8 => "and-long",
+        0xA1u8 => "or-long",
+        0xA2u8 => "xor-long",
+        0xA3u8 => "shl-long",
+        0xA4u8 => "shr-long",
+        0xA5u8 => "ushr-long",
+        0xA6u8 => "add-float",
+        0xA7u8 => "sub-float",
+        0xA8u8 => "mul-float",
+        0xA9u8 => "div-float",
+        0xAAu8 => "rem-float",
+        0xABu8 => "add-double",
+        0xACu8 => "sub-double",
+        0xADu8 => "mul-double",
+        0xAEu8 => "div-double",
+        0xAFu8 => "rem-double",
+        0xB0u8 => "add-int/2addr",
+        0xB1u8 => "sub-int/2addr",
+        0xB2u8 => "mul-int/2addr",
+        0xB3u8 => "div-int/2addr",
+        0xB4u8 => "rem-int/2addr",
+        0xB5u8 => "and-int/2addr",
+        0xB6u8 => "or-int/2addr",
+        0xB7u8 => "xor-int/2addr",
+        0xB8u8 => "shl-int/2addr",
+        0xB9u8 => "shr-int/2addr",
+        0xBAu8 => "ushr-int/2addr",
+        0xBBu8 => "add-long/2addr",
+        0xBCu8 => "sub-long/2addr",
+        0xBDu8 => "mul-long/2addr",
+        0xBEu8 => "div-long/2addr",
+        0xBFu8 => "rem-long/2addr",
+        0xC0u8 => "and-long/2addr",
+        0xC1u8 => "or-long/2addr",
+        0xC2u8 => "xor-long/2addr",
+        0xC3u8 => "shl-long/2addr",
+        0xC4u8 => "shr-long/2addr",
+        0xC5u8 => "ushr-long/2addr",
+        0xC6u8 => "add-float/2addr",
+        0xC7u8 => "sub-float/2addr",
+        0xC8u8 => "mul-float/2addr",
+        0xC9u8 => "div-float/2addr",
+        0xCAu8 => "rem-float/2addr",
+        0xCBu8 => "add-double/2addr",
+        0xCCu8 => "sub-double/2addr",
+        0xCDu8 => "mul-double/2addr",
+        0xCEu8 => "div-double/2addr",
+        0xCFu8 => "rem-double/2addr",
+        0xD0u8 => "add-int/lit16",
+        0xD1u8 => "rsub-int",
+        0xD2u8 => "mul-int/lit16",
+        0xD3u8 => "div-int/lit16",
+        0xD4u8 => "rem-int/lit16",
+        0xD5u8 => "and-int/lit16",
+        0xD6u8 => "or-int/lit16",
+        0xD7u8 => "xor-int/lit16",
+        0xD8u8 => "add-int/lit8",
+        0xD9u8 => "rsub-int/lit8",
+        0xDAu8 => "mul-int/lit8",
+        0xDBu8 => "div-int/lit8",
+        0xDCu8 => "rem-int/lit8",
+        0xDDu8 => "and-int/lit8",
+        0xDEu8 => "or-int/lit8",
+        0xDFu8 => "xor-int/lit8",
+        0xE0u8 => "shl-int/lit8",
+        0xE1u8 => "shr-int/lit8",
+        0xE2u8 => "ushr-int/lit8",
+        0xFAu8 => "invoke-polymorphic",
+        0xFBu8 => "invoke-polymorphic/range",
+        0xFCu8 => "invoke-custom",
+        0xFDu8 => "invoke-custom/range",
+        0xFEu8 => "const-method-handle",
+        0xFFu8 => "const-method-type",
+        _ => "unused",
+    }
+}
+
+/// Mnemonic name for a decoded `DalvikInsn` (including pseudo-instruction payloads).
+pub fn DalvikInsn.name(ins: DalvikInsn) -> str {
+    match ins.format {
+        .PackedSwitchPayload => "packed-switch-payload",
+        .SparseSwitchPayload => "sparse-switch-payload",
+        .FillArrayDataPayload => "fill-array-data-payload",
+        _ => opcode_name(ins.opcode),
+    }
+}
+
+@inline(always)
+priv fn sign_ext4(v: u16) -> i64 {
+    let x: u16 = v & 0x0Fu16
+    if (x & 0x08u16) != 0u16 { (x.to_i64()) - 16i64 } else { x.to_i64() }
+}
+
+@inline(always)
+priv fn sign_ext8(v: u16) -> i64 {
+    let x: u16 = v & 0xFFu16
+    if (x & 0x80u16) != 0u16 { (x.to_i64()) - 256i64 } else { x.to_i64() }
+}
+
+@inline(always)
+priv fn sign_ext16(v: u16) -> i64 {
+    v.to_i16().to_i64()
+}
+
+@inline(always)
+priv fn sign_ext32(lo: u16, hi: u16) -> i64 {
+    let u: u32 = lo.to_u32() | (hi.to_u32() << 16u32)
+    u.to_i32().to_i64()
+}
+
+/// Zero-allocation Dalvik bytecode decoder over a `code_item`'s 16-bit code units.
+@derive(Copy)
+pub struct DalvikInsnIter {
+    priv data: [u8]
+    priv endian: Endian
+    priv insns_off: u64
+    priv insns_size: u32
+    priv pc: u32
+}
+
+/// Construct a `DalvikInsnIter` directly over a raw `insns` byte slice (`len` must be even).
+pub fn DalvikInsnIter.from_raw(insns_bytes: [u8], endian: Endian) -> DalvikInsnIter {
+    DalvikInsnIter {
+        data: insns_bytes,
+        endian,
+        insns_off: 0u64,
+        insns_size: (insns_bytes.len() / 2u64).to_u32(),
+        pc: 0u32,
+    }
+}
+
+/// Current code-unit program counter.
+@inline(always)
+pub fn DalvikInsnIter.pc(it: DalvikInsnIter) -> u32 {
+    it.pc
+}
+
+@inline(always)
+priv fn insn_unit_at(it: DalvikInsnIter, idx: u32) -> u16 {
+    load_u16_endian(it.data, it.insns_off + idx.to_u64() * 2u64, it.endian)
+}
+
+/// Decode the next Dalvik instruction or pseudo-payload (zero heap allocations).
+pub fn DalvikInsnIter.next(mut it: DalvikInsnIter) -> Option<DalvikInsn> fails { DexError } {
+    if it.pc >= it.insns_size {
+        return .None
+    }
+    let pc: u32 = it.pc
+    let rem: u32 = it.insns_size - pc
+    let u0: u16 = insn_unit_at(it, pc)
+    let op: u8 = (u0 & 0xFFu16).to_u8()
+
+    // Pseudo-instruction payloads embedded in the code stream (identified by full 16-bit unit).
+    if u0 == 0x0100u16 {
+        if rem < 4u32 { fail .InvalidInstruction { pc, opcode: op } }
+        let sz: u32 = insn_unit_at(it, pc + 1u32).to_u32()
+        let width: u32 = 4u32 + sz * 2u32
+        if width > rem { fail .InvalidInstruction { pc, opcode: op } }
+        let first_key: i64 = sign_ext32(insn_unit_at(it, pc + 2u32), insn_unit_at(it, pc + 3u32))
+        it.pc = pc + width
+        return .Some(DalvikInsn {
+            pc, width, opcode: 0u8, format: .PackedSwitchPayload,
+            reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+            imm: first_key, ref_idx: sz, proto_idx: 0u16,
+        })
+    }
+    if u0 == 0x0200u16 {
+        if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+        let sz: u32 = insn_unit_at(it, pc + 1u32).to_u32()
+        let width: u32 = 2u32 + sz * 4u32
+        if width > rem { fail .InvalidInstruction { pc, opcode: op } }
+        it.pc = pc + width
+        return .Some(DalvikInsn {
+            pc, width, opcode: 0u8, format: .SparseSwitchPayload,
+            reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+            imm: sz.to_i64(), ref_idx: sz, proto_idx: 0u16,
+        })
+    }
+    if u0 == 0x0300u16 {
+        if rem < 4u32 { fail .InvalidInstruction { pc, opcode: op } }
+        let elem_width: u32 = insn_unit_at(it, pc + 1u32).to_u32()
+        let count: u32 = insn_unit_at(it, pc + 2u32).to_u32()
+            | (insn_unit_at(it, pc + 3u32).to_u32() << 16u32)
+        let data_bytes: u64 = count.to_u64() * elem_width.to_u64()
+        let data_units: u64 = (data_bytes + 1u64) / 2u64
+        let total_units: u64 = 4u64 + data_units
+        if total_units > rem.to_u64() { fail .InvalidInstruction { pc, opcode: op } }
+        let width: u32 = total_units.to_u32()
+        it.pc = pc + width
+        return .Some(DalvikInsn {
+            pc, width, opcode: 0u8, format: .FillArrayDataPayload,
+            reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+            imm: count.to_i64(), ref_idx: elem_width, proto_idx: 0u16,
+        })
+    }
+
+    let fmt: InsnFormat = opcode_format(op)
+    let aa: u16 = (u0 >> 8u16) & 0xFFu16
+
+    match fmt {
+        .F10x => {
+            it.pc = pc + 1u32
+            .Some(DalvikInsn {
+                pc, width: 1u32, opcode: op, format: fmt,
+                reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F12x => {
+            it.pc = pc + 1u32
+            .Some(DalvikInsn {
+                pc, width: 1u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: aa & 0x0Fu16, r1: aa >> 4u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F11n => {
+            it.pc = pc + 1u32
+            .Some(DalvikInsn {
+                pc, width: 1u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa & 0x0Fu16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext4(aa >> 4u16), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F11x => {
+            it.pc = pc + 1u32
+            .Some(DalvikInsn {
+                pc, width: 1u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F10t => {
+            it.pc = pc + 1u32
+            .Some(DalvikInsn {
+                pc, width: 1u32, opcode: op, format: fmt,
+                reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext8(aa), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F20t => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext16(u1), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F22x => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: aa, r1: u1, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F21t | .F21s => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext16(u1), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F21h => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let imm_val: i64 = if op == 0x15u8 {
+                (u1.to_u32() << 16u32).to_i32().to_i64()
+            } else {
+                (u1.to_u64() << 48u64).to_i64()
+            }
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: imm_val, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F21c => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: 0u16,
+            })
+        },
+        .F23x => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 3u8, r0: aa, r1: u1 & 0xFFu16, r2: u1 >> 8u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F22b => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: aa, r1: u1 & 0xFFu16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext8(u1 >> 8u16), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F22t | .F22s => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: aa & 0x0Fu16, r1: aa >> 4u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext16(u1), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F22c => {
+            if rem < 2u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            it.pc = pc + 2u32
+            .Some(DalvikInsn {
+                pc, width: 2u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: aa & 0x0Fu16, r1: aa >> 4u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: 0u16,
+            })
+        },
+        .F30t => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: 0u8, r0: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext32(u1, u2), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F32x => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: 2u8, r0: u1, r1: u2, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F31i | .F31t => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: sign_ext32(u1, u2), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        .F31c => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: u1.to_u32() | (u2.to_u32() << 16u32), proto_idx: 0u16,
+            })
+        },
+        .F35c => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            let count: u8 = (aa >> 4u16).to_u8()
+            if count > 5u8 { fail .InvalidInstruction { pc, opcode: op } }
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: count,
+                r0: u2 & 0x0Fu16,
+                r1: (u2 >> 4u16) & 0x0Fu16,
+                r2: (u2 >> 8u16) & 0x0Fu16,
+                r3: (u2 >> 12u16) & 0x0Fu16,
+                r4: aa & 0x0Fu16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: 0u16,
+            })
+        },
+        .F3rc => {
+            if rem < 3u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            it.pc = pc + 3u32
+            .Some(DalvikInsn {
+                pc, width: 3u32, opcode: op, format: fmt,
+                reg_count: aa.to_u8(), r0: u2, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: 0u16,
+            })
+        },
+        .F45cc => {
+            if rem < 4u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            let u3: u16 = insn_unit_at(it, pc + 3u32)
+            let count: u8 = (aa >> 4u16).to_u8()
+            if count > 5u8 { fail .InvalidInstruction { pc, opcode: op } }
+            it.pc = pc + 4u32
+            .Some(DalvikInsn {
+                pc, width: 4u32, opcode: op, format: fmt,
+                reg_count: count,
+                r0: u2 & 0x0Fu16,
+                r1: (u2 >> 4u16) & 0x0Fu16,
+                r2: (u2 >> 8u16) & 0x0Fu16,
+                r3: (u2 >> 12u16) & 0x0Fu16,
+                r4: aa & 0x0Fu16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: u3,
+            })
+        },
+        .F4rcc => {
+            if rem < 4u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            let u3: u16 = insn_unit_at(it, pc + 3u32)
+            it.pc = pc + 4u32
+            .Some(DalvikInsn {
+                pc, width: 4u32, opcode: op, format: fmt,
+                reg_count: aa.to_u8(), r0: u2, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: 0i64, ref_idx: u1.to_u32(), proto_idx: u3,
+            })
+        },
+        .F51l => {
+            if rem < 5u32 { fail .InvalidInstruction { pc, opcode: op } }
+            let u1: u16 = insn_unit_at(it, pc + 1u32)
+            let u2: u16 = insn_unit_at(it, pc + 2u32)
+            let u3: u16 = insn_unit_at(it, pc + 3u32)
+            let u4: u16 = insn_unit_at(it, pc + 4u32)
+            let wide: u64 = u1.to_u64()
+                | (u2.to_u64() << 16u64)
+                | (u3.to_u64() << 32u64)
+                | (u4.to_u64() << 48u64)
+            it.pc = pc + 5u32
+            .Some(DalvikInsn {
+                pc, width: 5u32, opcode: op, format: fmt,
+                reg_count: 1u8, r0: aa, r1: 0u16, r2: 0u16, r3: 0u16, r4: 0u16,
+                imm: wide.to_i64(), ref_idx: 0u32, proto_idx: 0u16,
+            })
+        },
+        _ => fail .InvalidInstruction { pc, opcode: op },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Debug Info Stream (`debug_info_item`, zero heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Decoded bytecode event from a DEX `debug_info_item` state machine.
+@derive(Copy, Eq, Show)
+pub enum DebugOp {
+    EndSequence,
+    AdvancePc { addr_diff: u32 },
+    AdvanceLine { line_diff: i32 },
+    StartLocal { register_num: u32, name_idx: Option<u32>, type_idx: Option<u32> },
+    StartLocalExtended { register_num: u32, name_idx: Option<u32>, type_idx: Option<u32>, sig_idx: Option<u32> },
+    EndLocal { register_num: u32 },
+    RestartLocal { register_num: u32 },
+    SetPrologueEnd,
+    SetEpilogueBegin,
+    SetFile { name_idx: Option<u32> },
+    Special { line_diff: i32, addr_diff: u32 },
+}
+
+/// Zero-allocation header & bytecode iterator over a DEX `debug_info_item`.
+@derive(Copy)
+pub struct DebugInfoView {
+    priv data: [u8]
+    pub line_start: u32
+    pub parameters_size: u32
+    priv params_off: u64
+    priv ops_off: u64
+}
+
+/// Parse a `debug_info_item` at `debug_info_off` (zero heap allocations).
+pub fn DebugInfoView.parse(dex: DexView, debug_info_off: u32) -> DebugInfoView fails { DexError } {
+    dex.check_data_offset(debug_info_off)?
+    let data: [u8] = dex.bytes()
+    let ls: LebU32 = read_uleb128(data, debug_info_off.to_u64())?
+    let ps: LebU32 = read_uleb128(data, ls.next)?
+    let params_off: u64 = ps.next
+    let pos: u64 = params_off
+    let i: u32 = 0u32
+    while i < ps.value {
+        let p: LebOptU32 = read_uleb128p1(data, pos)?
+        pos = p.next
+        i += 1u32
+    }
+    DebugInfoView {
+        data,
+        line_start: ls.value,
+        parameters_size: ps.value,
+        params_off,
+        ops_off: pos,
+    }
+}
+
+/// Zero-allocation iterator over `DebugOp` bytecodes of a `DebugInfoView`.
+@derive(Copy)
+pub struct DebugOpIter {
+    priv data: [u8]
+    priv pos: u64
+    priv done: bool
+}
+
+@inline(always)
+pub fn DebugInfoView.ops(v: DebugInfoView) -> DebugOpIter {
+    DebugOpIter { data: v.data, pos: v.ops_off, done: false }
+}
+
+pub fn DebugOpIter.next(mut it: DebugOpIter) -> Option<DebugOp> fails { DexError } {
+    if it.done {
+        return .None
+    }
+    if it.pos >= it.data.len() {
+        fail .Truncated { offset: it.pos, needed: 1u64, available: 0u64 }
+    }
+    let op: u8 = it.data[it.pos]
+    let p: u64 = it.pos + 1u64
+    match op {
+        0x00u8 => {
+            it.pos = p
+            it.done = true
+            .Some(.EndSequence)
+        },
+        0x01u8 => {
+            let r: LebU32 = read_uleb128(it.data, p)?
+            it.pos = r.next
+            .Some(.AdvancePc { addr_diff: r.value })
+        },
+        0x02u8 => {
+            let r: LebI32 = read_sleb128(it.data, p)?
+            it.pos = r.next
+            .Some(.AdvanceLine { line_diff: r.value })
+        },
+        0x03u8 => {
+            let reg: LebU32 = read_uleb128(it.data, p)?
+            let nm: LebOptU32 = read_uleb128p1(it.data, reg.next)?
+            let ty: LebOptU32 = read_uleb128p1(it.data, nm.next)?
+            it.pos = ty.next
+            .Some(.StartLocal { register_num: reg.value, name_idx: nm.value, type_idx: ty.value })
+        },
+        0x04u8 => {
+            let reg: LebU32 = read_uleb128(it.data, p)?
+            let nm: LebOptU32 = read_uleb128p1(it.data, reg.next)?
+            let ty: LebOptU32 = read_uleb128p1(it.data, nm.next)?
+            let sg: LebOptU32 = read_uleb128p1(it.data, ty.next)?
+            it.pos = sg.next
+            .Some(.StartLocalExtended {
+                register_num: reg.value,
+                name_idx: nm.value,
+                type_idx: ty.value,
+                sig_idx: sg.value,
+            })
+        },
+        0x05u8 => {
+            let r: LebU32 = read_uleb128(it.data, p)?
+            it.pos = r.next
+            .Some(.EndLocal { register_num: r.value })
+        },
+        0x06u8 => {
+            let r: LebU32 = read_uleb128(it.data, p)?
+            it.pos = r.next
+            .Some(.RestartLocal { register_num: r.value })
+        },
+        0x07u8 => {
+            it.pos = p
+            .Some(.SetPrologueEnd)
+        },
+        0x08u8 => {
+            it.pos = p
+            .Some(.SetEpilogueBegin)
+        },
+        0x09u8 => {
+            let nm: LebOptU32 = read_uleb128p1(it.data, p)?
+            it.pos = nm.next
+            .Some(.SetFile { name_idx: nm.value })
+        },
+        _ => {
+            let adj: u32 = (op - 0x0Au8).to_u32()
+            it.pos = p
+            .Some(.Special {
+                line_diff: -4i32 + (adj % 15u32).to_i32(),
+                addr_diff: adj / 15u32,
+            })
+        },
+    }
+}

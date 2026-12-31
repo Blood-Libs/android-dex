@@ -1,0 +1,129 @@
+# `android_dex`
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/android-dex@v0.1.0 --name android_dex` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood `v0.0.26` zero-allocation binary codec, Dalvik bytecode disassembler, annotations/encoded-value parser, and canonical `.dex` builder for the **Android Dalvik Executable Format (`.dex` v035–v041)**.
+
+- **100% Pure:** `caps: []`, `0 unsafe`, zero external dependencies (Blood `std` only), zero disk or network I/O.
+- **Portable:** compiles identically to native LLVM (`x86_64` / `arm64`), the Blood BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Zero-allocation views & iterators:** `@derive(Copy)` `DexView`, `MapListIter`, `ClassDefIter`, `TypeListIter`, `ClassDataView`, `EncodedFieldIter`, `EncodedMethodIter`, `CodeItemView`, `TryItemIter`, `CatchHandlerIter`, `DalvikInsnIter`, `DebugInfoView`, `AnnotationsDirectoryView`, `decode_mutf8_into`, and binary search (`find_string_id_mutf8`, `find_class_def`) — all proven `@budget(max_heap_allocs: 0)` in the Blood BIR VM (including on real-world 555 KiB production Android `classes.dex` APKs).
+
+## Installation
+
+Add to `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    deps: [
+        Dep {
+            name: "android_dex"
+            source: .Git { url: "https://github.com/Blood-Libs/android-dex.git", tag: "v0.1.0" }
+            caps: []
+        }
+    ]
+}
+```
+
+## Quick Start
+
+### Parse a `.dex` file and disassemble Dalvik bytecode (zero heap allocations)
+
+```blood
+let dex: android_dex.DexView = android_dex.DexView.open(dex_bytes)?
+let cls_it: android_dex.ClassDefIter = dex.class_defs()
+loop {
+    let .Some(cls) = cls_it.next() else { break }
+    let name: android_dex.StringDataView = dex.type_descriptor(cls.class_idx)?
+    if dex.class_data(cls)? is .Some(cd) {
+        let vm_it: android_dex.EncodedMethodIter = cd.virtual_methods()
+        loop {
+            let .Some(em) = vm_it.next()? else { break }
+            if dex.code_item(em.code_off)? is .Some(code) {
+                let ins_it: android_dex.DalvikInsnIter = code.instructions()
+                loop {
+                    let .Some(ins) = ins_it.next()? else { break }
+                    let _ = ins.name()
+                }
+            }
+        }
+    }
+}
+```
+
+### Build a canonical `.dex` file (with automatic SHA-1 + Adler-32)
+
+```blood
+let w: android_dex.DexWriter = android_dex.DexWriter.new()
+w.add_class(android_dex.ClassDefSpec {
+    descriptor: "Lcom/example/Hello;",
+    access_flags: android_dex.ACC_PUBLIC | android_dex.ACC_FINAL,
+    superclass: .Some("Ljava/lang/Object;"),
+    interfaces: [],
+    source_file: .Some("Hello.java"),
+    static_fields: [],
+    instance_fields: [],
+    direct_methods: [
+        android_dex.MethodDefSpec {
+            name: "answer",
+            return_type: "I",
+            param_types: [],
+            access_flags: android_dex.ACC_PUBLIC | android_dex.ACC_STATIC,
+            code: .Some(android_dex.CodeSpec {
+                registers_size: 1u16,
+                ins_size: 0u16,
+                outs_size: 0u16,
+                insns: [0x0013u16, 42u16, 0x000Fu16], // const/16 v0, 42; return v0
+                tries: [],
+                handlers: [],
+            }),
+        },
+    ],
+    virtual_methods: [],
+    static_values: [],
+    class_annotations: [],
+})
+let bytes: Vec<u8> = w.finish()?
+let dex: android_dex.DexView = android_dex.DexView.open(bytes.view_of())?
+assert dex.class_def_count() == 1u32
+```
+
+## Coverage & Parity vs `dex` (`letmutx/dex-parser` `0.5.0`)
+
+| Feature | `dex` `0.5.0` | `android_dex` `0.1.0` |
+|---|---|---|
+| 112-byte DEX Header (`v035`–`v041`) | Yes | Yes (`DexVersion.V035..V041`) |
+| Little-Endian (`0x12345678`) & Big-Endian (`0x78563412`) | Yes | Yes (parser + writer) |
+| Adler-32 Checksum Verification (`data[12..]`) | Yes (`adler32`) | Yes (chunked pure-Blood RFC 1950) |
+| SHA-1 Signature Verification (`data[32..]`) | No | Yes (zero-alloc FIPS 180-4 SHA-1) |
+| Strict 32-bit `uleb128` / `sleb128` / `uleb128p1` | Read (`scroll`) | Read + Write (strict 1..=5B overflow checks) |
+| MUTF-8 (`0xC0 0x80` NUL + 6-byte CESU-8 surrogates) | Decode (`cesu8`) | Decode + Zero-alloc `decode_mutf8_into` + Encode + UTF-16 ordering |
+| All 6 ID Tables (`string`, `type`, `proto`, `field`, `method`, `class_def`) | Yes (LRU + `Rc`) | Yes (O(1) zero-alloc `DexView`) |
+| `map_list` (`0x0000..=0x2006`, `0xF000`) & `method_handles` | Yes | Yes (`MapListIter` zero-alloc) |
+| `class_data_item` Delta Decoding (`encoded_field` / `encoded_method`) | Yes (`Vec`) | Yes (zero-alloc `ClassDataView` + single-pass `ClassDataHeader`) |
+| `code_item`, `try_item`, `encoded_catch_handler_list` | Yes (`Vec`) | Yes (zero-alloc `CodeItemView`, `TryItemIter`, `CatchHandlerIter`) |
+| Full Dalvik Bytecode Disassembler (`10x`..`51l`, `45cc`/`4rcc`, payloads) | No (raw `Vec<u16>`) | Yes (zero-alloc `DalvikInsnIter`, `0x00..=0xFF` + switch/array payloads) |
+| `debug_info_item` State Machine Bytecodes | Yes (`Vec`) | Yes (zero-alloc `DebugInfoView` + `DebugOpIter`) |
+| All 18 `encoded_value` Types & `annotations_directory_item` | Yes | Yes (spec right-zero-ext float/double + `MAX_DEPTH = 32` guard) |
+| Canonical `.dex` Writer (`DexWriter`) | No | Yes (sorted/dedup pools, code/tries, annotations, SHA-1 + Adler-32) |
+| Pure / `0 unsafe` / Freestanding WASM32 | `memmap2` dep | Yes (`caps: []`, `0 unsafe`, `0` host imports, `@budget(max_heap_allocs: 0)`) |
+
+## Limitations
+
+- `android_dex` targets standard `.dex` files (`v035`–`v041`); ODEX (`dey\n`), VDEX, CDEX, and ART OAT container wrappers are outside scope.
+- `DexWriter` currently emits class-level annotations (`annotations_directory_item`), static values, `code_item`s with `try/catch` handlers, and all 6 canonical ID/def tables; emitting per-field/per-method/per-parameter annotations and `debug_info_item` streams in `DexWriter` is left for a future release (reading all of them is fully supported).
+- `DexHeader` (108 B) and `DexView` (80 B) are `@derive(Copy)` value views slightly above the default 64-byte `large_copy_struct` lint threshold, explicitly allowed in `blood-lint.json`.
+
+## Verification
+
+```sh
+blood check
+blood lint
+blood test --engine vm
+```
+
+## License & Credits
+
+Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream study attribution to `letmutx/dex-parser` (MIT) and the Android DEX / Dalvik Bytecode specifications.
