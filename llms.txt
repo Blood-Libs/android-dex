@@ -1,0 +1,29 @@
+# android-dex (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Android Dalvik Executable (.dex v035-v041) codec: Adler-32/SHA-1, LE/BE, ULEB128/MUTF-8, all 6 ID tables, Dalvik bytecode decoder, annotations & DexWriter
+
+- Version: v0.1.0
+- Package name: android_dex
+- Install: `blood pkg add github:Blood-Libs/android-dex@v0.1.0 --name android_dex`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/android-dex
+- Docs: https://blood-libs.github.io/android-dex/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.147 ms vs Rust 0.372 ms (2.52x Rust/Blood)
+- WASM32: Blood 0.168 ms vs Rust 0.464 ms
+- Native ELF: Blood 171.1 KiB vs Rust 377.1 KiB (-55%)
+- Peak RSS: Blood 1888 KiB vs Rust 2412 KiB (-22%)
+
+## Modules (8 source files, 7154 LOC, 44 pub fn)
+- `annotations.blood` (561 LOC, 4 pub fn, 27 pub types)
+- `bytecode.blood` (1109 LOC, 2 pub fn, 11 pub types)
+- `class_data.blood` (244 LOC, 1 pub fn, 6 pub types)
+- `dex.blood` (677 LOC, 5 pub fn, 10 pub types)
+- `encoding.blood` (771 LOC, 17 pub fn, 4 pub types)
+- `error.blood` (310 LOC, 7 pub fn, 33 pub types)
+- `header.blood` (488 LOC, 6 pub fn, 27 pub types)
+- `writer.blood` (1473 LOC, 2 pub fn, 11 pub types)
